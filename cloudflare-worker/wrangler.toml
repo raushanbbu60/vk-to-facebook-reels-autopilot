@@ -13,4 +13,4 @@ GITHUB_REF = "main"
 
 [[kv_namespaces]]
 binding = "VK_FB_STATE"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+id = "715ed1dd08034bd6b8a85518291e2d09"
