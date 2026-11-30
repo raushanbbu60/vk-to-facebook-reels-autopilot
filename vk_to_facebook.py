@@ -538,6 +538,32 @@ def publish_facebook_photos(page_id: str, page_token: str, photo_urls: list[str]
     return str(feed_data.get("id") or "published")
 
 
+def resolve_page_access_token(page_id: str, token: str, secrets: list[str]) -> str:
+    """Ensure we have a Page Access Token even if ROUTES_JSON holds a User Access Token."""
+    try:
+        me = requests.get(
+            f"https://graph.facebook.com/{FB_GRAPH_VERSION}/me",
+            params={"fields": "id", "access_token": token},
+            timeout=20,
+        ).json()
+        if str(me.get("id") or "") == str(page_id):
+            return token
+
+        acc = requests.get(
+            f"https://graph.facebook.com/{FB_GRAPH_VERSION}/me/accounts",
+            params={"fields": "id,access_token", "limit": "100", "access_token": token},
+            timeout=20,
+        ).json()
+        for page in acc.get("data") or []:
+            if str(page.get("id") or "") == str(page_id) and page.get("access_token"):
+                page_tok = str(page["access_token"]).strip()
+                secrets.append(page_tok)
+                return page_tok
+    except Exception as exc:
+        print(f"[warn] Page token resolution check failed: {redact_secrets(str(exc), secrets)}", file=sys.stderr)
+    return token
+
+
 def deliver_item(
     route: dict[str, Any],
     item: dict[str, Any],
@@ -546,7 +572,8 @@ def deliver_item(
     secrets: list[str],
 ) -> None:
     page_id = str(route["fb_page_id"]).strip()
-    page_token = str(route["fb_page_token"]).strip()
+    raw_page_token = str(route["fb_page_token"]).strip()
+    page_token = resolve_page_access_token(page_id, raw_page_token, secrets)
 
     enrich_video_text(item, vk_token, secrets)
     caption = generate_english_caption(item, gemini_key, secrets)
