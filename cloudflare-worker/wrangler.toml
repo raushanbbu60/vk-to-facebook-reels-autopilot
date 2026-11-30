@@ -1,0 +1,16 @@
+name = "vk-to-facebook-watcher"
+main = "src/index.js"
+compatibility_date = "2025-11-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+GITHUB_OWNER = "raushanbbu60"
+GITHUB_REPO = "vk-to-facebook-reels-autopilot"
+GITHUB_WORKFLOW = "vk_to_facebook.yml"
+GITHUB_REF = "main"
+
+[[kv_namespaces]]
+binding = "VK_FB_STATE"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
