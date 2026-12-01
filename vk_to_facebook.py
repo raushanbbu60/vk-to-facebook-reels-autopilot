@@ -253,6 +253,38 @@ def candidate_urls(item: dict[str, Any]) -> list[str]:
     return urls
 
 
+def download_direct_vk_mp4_fallback(url: str, work_dir: Path) -> Path | None:
+    """Fallback downloader if yt-dlp hits the VK subtitle NoneType.split bug."""
+    try:
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=20)
+        resp.raise_for_status()
+        m = re.search(r"var\s+playerParams\s*=\s*(\{.+?\})\s*;\s*\n", resp.text)
+        if not m:
+            return None
+        player = json.loads(m.group(1))
+        data = (player.get("params") or [{}])[0]
+        candidates: list[tuple[int, str]] = []
+        for k, v in data.items():
+            if isinstance(v, str) and v.startswith("http") and k.startswith(("url", "cache")):
+                hm = re.match(r"^(?:url|cache)(\d+)", k)
+                height = int(hm.group(1)) if hm else 0
+                candidates.append((height, v))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        mp4_url = candidates[0][1]
+        out_path = work_dir / "raw.mp4"
+        with requests.get(mp4_url, headers=HTTP_HEADERS, stream=True, timeout=180) as dl:
+            dl.raise_for_status()
+            with out_path.open("wb") as fh:
+                for chunk in dl.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        fh.write(chunk)
+        return out_path if out_path.exists() and out_path.stat().st_size > 0 else None
+    except Exception:
+        return None
+
+
 def download_video(item: dict[str, Any], work_dir: Path) -> Path:
     out_tmpl = str(work_dir / "raw.%(ext)s")
     fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
@@ -288,6 +320,9 @@ def download_video(item: dict[str, Any], work_dir: Path) -> Path:
                         return f
             last_err = (proc.stderr or proc.stdout or "yt-dlp failed")[:240]
             if "NoneType" in last_err and "split" in last_err:
+                direct = download_direct_vk_mp4_fallback(url, work_dir)
+                if direct:
+                    return direct
                 break
             time.sleep(1.5 * (2**attempt))
     raise RuntimeError(f"Failed to download video {item['id']}: {last_err}")
@@ -360,7 +395,34 @@ def apply_light_ffmpeg_edit(raw_path: Path, work_dir: Path) -> tuple[Path, dict[
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=420)
     if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        raise RuntimeError(f"FFmpeg edit failed: {(proc.stderr or '')[-300:]}")
+        # Self-healing fallback: clean metadata-stripped re-encode without crop/tempo filters
+        fallback_cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_path),
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "22",
+            "-pix_fmt",
+            "yuv420p",
+            *(["-c:a", "aac", "-b:a", "128k"] if meta["has_audio"] else ["-an"]),
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+        fb_proc = subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=420)
+        if fb_proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+            raise RuntimeError(f"FFmpeg edit failed: {(fb_proc.stderr or proc.stderr or '')[-300:]}")
     edited_meta = probe_media(out_path)
     return out_path, edited_meta
 
@@ -436,10 +498,24 @@ def generate_english_caption(item: dict[str, Any], gemini_key: str | None, secre
     return f"{cleaned_en}\n\n{hashtags}"[:1900]
 
 
+def rewind_file_kwargs(kwargs: dict[str, Any]) -> None:
+    data_arg = kwargs.get("data")
+    if hasattr(data_arg, "seek"):
+        data_arg.seek(0)
+    files_arg = kwargs.get("files")
+    if isinstance(files_arg, dict):
+        for val in files_arg.values():
+            if isinstance(val, tuple) and len(val) >= 2 and hasattr(val[1], "seek"):
+                val[1].seek(0)
+            elif hasattr(val, "seek"):
+                val.seek(0)
+
+
 def fb_post(url: str, secrets: list[str], **kwargs: Any) -> dict[str, Any]:
     last_err: Exception | None = None
     for attempt in range(3):
         try:
+            rewind_file_kwargs(kwargs)
             resp = requests.post(url, **kwargs)
             data = resp.json() if resp.content else {}
             if resp.status_code >= 400 or "error" in data:
@@ -513,24 +589,56 @@ def publish_facebook_video(page_id: str, page_token: str, video_path: Path, capt
     return str(data.get("id") or "published")
 
 
-def publish_facebook_photos(page_id: str, page_token: str, photo_urls: list[str], caption: str, secrets: list[str]) -> str:
-    if len(photo_urls) == 1:
-        data = fb_post(
+def fb_upload_single_photo(
+    page_id: str,
+    page_token: str,
+    photo_url: str,
+    caption: str | None,
+    published: bool,
+    secrets: list[str],
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"url": photo_url, "access_token": page_token}
+    if not published:
+        payload["published"] = "false"
+    if caption is not None:
+        payload["caption"] = caption
+    try:
+        return fb_post(
             f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/photos",
             secrets,
-            data={"url": photo_urls[0], "caption": caption, "access_token": page_token},
+            data=payload,
             timeout=60,
         )
+    except Exception:
+        # Fallback if VK CDN rejects Meta's server-side URL fetcher: download locally and upload binary
+        img_resp = requests.get(photo_url, headers=HTTP_HEADERS, timeout=30)
+        img_resp.raise_for_status()
+        with tempfile.TemporaryDirectory(prefix="vk_img_") as td:
+            img_path = Path(td) / "photo.jpg"
+            img_path.write_bytes(img_resp.content)
+            form_data: dict[str, Any] = {"access_token": page_token}
+            if not published:
+                form_data["published"] = "false"
+            if caption is not None:
+                form_data["caption"] = caption
+            with img_path.open("rb") as fh:
+                return fb_post(
+                    f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/photos",
+                    secrets,
+                    data=form_data,
+                    files={"source": ("photo.jpg", fh, "image/jpeg")},
+                    timeout=60,
+                )
+
+
+def publish_facebook_photos(page_id: str, page_token: str, photo_urls: list[str], caption: str, secrets: list[str]) -> str:
+    if len(photo_urls) == 1:
+        data = fb_upload_single_photo(page_id, page_token, photo_urls[0], caption, True, secrets)
         return str(data.get("post_id") or data.get("id") or "published")
 
     attached: dict[str, str] = {}
     for idx, purl in enumerate(photo_urls[:10]):
-        up = fb_post(
-            f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/photos",
-            secrets,
-            data={"url": purl, "published": "false", "access_token": page_token},
-            timeout=60,
-        )
+        up = fb_upload_single_photo(page_id, page_token, purl, None, False, secrets)
         if up.get("id"):
             attached[f"attached_media[{idx}]"] = json.dumps({"media_fbid": str(up["id"])})
     feed_data = fb_post(
