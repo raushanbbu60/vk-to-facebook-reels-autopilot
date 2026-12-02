@@ -767,8 +767,7 @@ def process_route(
         return
 
     if not route_ids:
-        video_items = [it for it in items if it["kind"] == "video"]
-        newest = video_items[-1] if video_items else items[-1]
+        newest = items[-1]
         print(f"[info] [{name}] First-run bootstrap: delivering {newest['id']} and marking {len(items) - 1} older seen.")
         deliver_item(route, newest, vk_token, gemini_key, secrets)
         ordered_ids = [it["id"] for it in items if it["id"] != newest["id"]] + [newest["id"]]
