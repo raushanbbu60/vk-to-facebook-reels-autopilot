@@ -24,10 +24,10 @@ HTTP_HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-flash-latest",
     "gemini-2.5-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-2.5-flash",
+    "gemini-flash-latest",
 ]
 GROQ_CHAT_MODELS = [
     "llama-3.3-70b-versatile",
@@ -307,23 +307,22 @@ def parse_json_array(raw_text: str) -> list[dict[str, Any]] | None:
         return None
 
 
-def translate_segments_scene_locked(
-    segments: list[dict[str, Any]],
+def _translate_batch_scene_locked(
+    batch: list[dict[str, Any]],
     context_text: str,
     gemini_key: str | None,
     groq_key: str | None,
 ) -> list[str]:
-    """Translate Russian segments into concise, natural Tier-1 US English strictly matched to each scene slot."""
     items_payload = [
         {
-            "idx": i,
+            "idx": k,
             "start": round(s["start"], 2),
             "end": round(s["end"], 2),
             "slot_sec": s["slot_sec"],
             "max_words": s["max_words"],
             "ru": s["ru"],
         }
-        for i, s in enumerate(segments)
+        for k, s in enumerate(batch)
     ]
 
     prompt = (
@@ -331,31 +330,32 @@ def translate_segments_scene_locked(
         "Translate each timed Russian speech segment into natural, warm, conversational US English "
         "for a female home/countryside lifestyle creator talking directly to a Tier-1 US/UK audience.\n\n"
         "CRITICAL RULES:\n"
-        "1. Keep exact 1-to-1 alignment: segment idx N MUST match what she says/shows in that exact scene.\n"
+        "1. Keep exact 1-to-1 alignment: item idx N MUST match what she says/shows in that exact scene.\n"
         "2. Respect max_words strictly so the spoken English fits inside slot_sec without rushing.\n"
         "3. Use idiomatic spoken US English (e.g. 'I'm tossing in...', 'Look how creamy this gets'), "
         "never stiff word-for-word translation.\n"
         "4. NO Russian/Cyrillic letters, NO emojis, NO hashtags, NO quotation marks unless spoken.\n"
-        "5. Return ONLY a valid JSON array matching the exact count of input items: "
+        f"5. Return ONLY a JSON array of EXACTLY {len(batch)} objects: "
         '[{"idx": 0, "en": "..."}, ...]\n\n'
         f"Post context (if any): {context_text or 'Everyday home/cooking lifestyle reel'}\n"
         f"Segments:\n{json.dumps(items_payload, ensure_ascii=False)}"
     )
 
     def _validate(parsed: list[dict[str, Any]] | None) -> list[str] | None:
-        if not parsed or len(parsed) != len(segments):
+        if not parsed or len(parsed) != len(batch):
             return None
         by_idx = {}
-        for row in parsed:
-            if not isinstance(row, dict) or "idx" not in row or "en" not in row:
+        for pos, row in enumerate(parsed):
+            if not isinstance(row, dict) or "en" not in row:
                 return None
             en = re.sub(r"[А-Яа-яЁё]+", "", str(row["en"])).strip()
             if not en:
                 return None
-            by_idx[int(row["idx"])] = en
-        if len(by_idx) != len(segments):
-            return None
-        return [by_idx[i] for i in range(len(segments))]
+            key = int(row["idx"]) if "idx" in row else pos
+            by_idx[key] = en
+        if all(i in by_idx for i in range(len(batch))):
+            return [by_idx[i] for i in range(len(batch))]
+        return None
 
     if gemini_key:
         for model in GEMINI_MODELS:
@@ -367,13 +367,16 @@ def translate_segments_scene_locked(
                         "contents": [{"parts": [{"text": prompt}]}],
                         "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"},
                     },
-                    timeout=35,
+                    timeout=60,
                 )
                 if resp.status_code == 200:
                     txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                     validated = _validate(parse_json_array(txt))
                     if validated:
                         return validated
+                    print(f"[warn] Gemini dub ({model}) batch length mismatch ({len(batch)})", file=sys.stderr)
+                else:
+                    print(f"[warn] Gemini dub ({model}) HTTP {resp.status_code}", file=sys.stderr)
             except Exception as exc:
                 print(f"[warn] Gemini dub translate ({model}) error: {exc}", file=sys.stderr)
 
@@ -388,25 +391,52 @@ def translate_segments_scene_locked(
                         "temperature": 0.25,
                         "messages": [{"role": "user", "content": prompt}],
                     },
-                    timeout=35,
+                    timeout=60,
                 )
                 if resp.status_code == 200:
                     txt = resp.json()["choices"][0]["message"]["content"]
                     validated = _validate(parse_json_array(txt))
                     if validated:
                         return validated
+                    print(f"[warn] Groq dub ({model}) batch length mismatch ({len(batch)})", file=sys.stderr)
+                else:
+                    print(f"[warn] Groq dub ({model}) HTTP {resp.status_code}: {resp.text[:140]}", file=sys.stderr)
             except Exception as exc:
                 print(f"[warn] Groq dub translate ({model}) error: {exc}", file=sys.stderr)
 
-    # Fallback: line-by-line GoogleTranslator
+    # Fallback: polite chunked GoogleTranslator with rate-limit guard
     from deep_translator import GoogleTranslator
 
     gt = GoogleTranslator(source="ru", target="en")
-    out = []
-    for s in segments:
-        tr = re.sub(r"[А-Яа-яЁё]+", "", gt.translate(s["ru"]) or "").strip()
-        out.append(tr or "Look how lovely this turns out.")
+    out: list[str] = []
+    for s in batch:
+        tr_text = ""
+        for att in range(3):
+            try:
+                time.sleep(0.35 + att * 1.2)
+                tr_text = re.sub(r"[А-Яа-яЁё]+", "", gt.translate(s["ru"]) or "").strip()
+                if tr_text:
+                    break
+            except Exception as exc:
+                print(f"[warn] GoogleTranslator retry ({att + 1}/3): {exc}", file=sys.stderr)
+                time.sleep(1.5 * (att + 1))
+        out.append(tr_text or "Look how lovely this turns out.")
     return out
+
+
+def translate_segments_scene_locked(
+    segments: list[dict[str, Any]],
+    context_text: str,
+    gemini_key: str | None,
+    groq_key: str | None,
+) -> list[str]:
+    """Translate Russian segments in safe 12-item batches into natural Tier-1 US English."""
+    results: list[str] = []
+    batch_size = 12
+    for offset in range(0, len(segments), batch_size):
+        batch = segments[offset : offset + batch_size]
+        results.extend(_translate_batch_scene_locked(batch, context_text, gemini_key, groq_key))
+    return results
 
 
 async def _edge_tts_to_file(text: str, voice: str, rate: str, out_mp3: Path) -> None:
