@@ -114,7 +114,7 @@ class MarinaVoiceCloner:
 
         if not hasattr(torch.jit, "script"):
             torch.jit.script = lambda fn=None, *a, **kw: fn if fn is not None else (lambda f: f)
-        from openvoice.api import ToneColorConverter
+        from openvoice.api import OpenVoiceBaseClass, ToneColorConverter
 
         torch.set_num_threads(max(2, os.cpu_count() or 4))
         self.cache_dir = cache_dir or Path(os.environ.get("OPENVOICE_CACHE_DIR", "/tmp/openvoice_cache"))
@@ -123,7 +123,11 @@ class MarinaVoiceCloner:
         pth = ckpt_dir / "converter" / "checkpoint.pth"
 
         self.device = "cpu"
-        self.converter = ToneColorConverter(str(cfg), device=self.device, enable_watermark=False)
+        conv = ToneColorConverter.__new__(ToneColorConverter)
+        OpenVoiceBaseClass.__init__(conv, str(cfg), device=self.device)
+        conv.watermark_model = None
+        conv.version = getattr(conv.hps, "_version_", "v1")
+        self.converter = conv
         self.converter.load_ckpt(str(pth))
         self.sr = int(self.converter.hps.data.sampling_rate)
 
