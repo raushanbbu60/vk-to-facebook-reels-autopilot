@@ -105,6 +105,9 @@ class MarinaVoiceCloner:
 
     def __init__(self, cache_dir: Path | None = None):
         import torch
+
+        if not hasattr(torch.jit, "script"):
+            torch.jit.script = lambda fn=None, *a, **kw: fn if fn is not None else (lambda f: f)
         from openvoice.api import ToneColorConverter
 
         torch.set_num_threads(max(2, os.cpu_count() or 4))
@@ -777,7 +780,7 @@ def dub_marina_video(
 def _fetch_marina_candidate_videos(vk_token: str, limit: int = 12) -> list[dict[str, Any]]:
     resp = requests.get(
         "https://api.vk.com/method/wall.get",
-        params={"domain": "izmesteva_marina", "count": 25, "access_token": vk_token, "v": VK_API_VERSION},
+        params={"domain": "izmesteva_marina", "count": 40, "access_token": vk_token, "v": VK_API_VERSION},
         headers=HTTP_HEADERS,
         timeout=20,
     ).json()
