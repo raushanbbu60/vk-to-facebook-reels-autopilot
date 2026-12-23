@@ -14,7 +14,8 @@ import requests
 import soundfile as sf
 
 VK_API_VERSION = "5.199"
-OPENVOICE_V2_ZIP = "https://myshell-public-repo-host.s3.amazonaws.com/openvoice/checkpoints_v2_0417.zip"
+OPENVOICE_V2_CFG_URL = "https://huggingface.co/myshell-ai/OpenVoiceV2/resolve/main/converter/config.json"
+OPENVOICE_V2_PTH_URL = "https://huggingface.co/myshell-ai/OpenVoiceV2/resolve/main/converter/checkpoint.pth"
 HTTP_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -73,30 +74,22 @@ def probe_video_duration(path: Path) -> tuple[float, bool]:
 
 
 def ensure_openvoice_checkpoints(ckpt_root: Path) -> Path:
-    """Download & unzip OpenVoice V2 checkpoints once into cache directory on cloud runner."""
-    converter_cfg = ckpt_root / "checkpoints_v2" / "converter" / "config.json"
-    converter_pth = ckpt_root / "checkpoints_v2" / "converter" / "checkpoint.pth"
-    if converter_cfg.exists() and converter_pth.exists():
+    """Download OpenVoice V2 converter checkpoints directly from Hugging Face into cloud runner cache."""
+    conv_dir = ckpt_root / "checkpoints_v2" / "converter"
+    converter_cfg = conv_dir / "config.json"
+    converter_pth = conv_dir / "checkpoint.pth"
+    if converter_cfg.exists() and converter_pth.exists() and converter_pth.stat().st_size > 10_000_000:
         return ckpt_root / "checkpoints_v2"
 
-    ckpt_root.mkdir(parents=True, exist_ok=True)
-    zip_path = ckpt_root / "checkpoints_v2_0417.zip"
-    if not zip_path.exists() or zip_path.stat().st_size < 10_000_000:
-        print(f"[dub] Downloading OpenVoice V2 checkpoints to {zip_path} ...")
-        with requests.get(OPENVOICE_V2_ZIP, stream=True, timeout=180) as r:
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    for url, dst in ((OPENVOICE_V2_CFG_URL, converter_cfg), (OPENVOICE_V2_PTH_URL, converter_pth)):
+        print(f"[dub] Downloading {dst.name} from Hugging Face ...")
+        with requests.get(url, stream=True, timeout=180) as r:
             r.raise_for_status()
-            with zip_path.open("wb") as fh:
+            with dst.open("wb") as fh:
                 for chunk in r.iter_content(chunk_size=1024 * 512):
                     if chunk:
                         fh.write(chunk)
-
-    import zipfile
-
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(ckpt_root)
-    zip_path.unlink(missing_ok=True)
-    if not converter_pth.exists():
-        raise RuntimeError(f"OpenVoice V2 checkpoints missing after extract in {ckpt_root}")
     return ckpt_root / "checkpoints_v2"
 
 
