@@ -78,18 +78,31 @@ def ensure_openvoice_checkpoints(ckpt_root: Path) -> Path:
     conv_dir = ckpt_root / "checkpoints_v2" / "converter"
     converter_cfg = conv_dir / "config.json"
     converter_pth = conv_dir / "checkpoint.pth"
-    if converter_cfg.exists() and converter_pth.exists() and converter_pth.stat().st_size > 10_000_000:
+    if converter_cfg.exists() and converter_pth.exists() and converter_pth.stat().st_size > 100_000_000:
         return ckpt_root / "checkpoints_v2"
 
     conv_dir.mkdir(parents=True, exist_ok=True)
-    for url, dst in ((OPENVOICE_V2_CFG_URL, converter_cfg), (OPENVOICE_V2_PTH_URL, converter_pth)):
+    for url, dst, min_bytes in (
+        (OPENVOICE_V2_CFG_URL, converter_cfg, 200),
+        (OPENVOICE_V2_PTH_URL, converter_pth, 100_000_000),
+    ):
+        if dst.exists() and dst.stat().st_size >= min_bytes:
+            continue
+        part = dst.with_suffix(dst.suffix + ".part")
         print(f"[dub] Downloading {dst.name} from Hugging Face ...")
-        with requests.get(url, stream=True, timeout=180) as r:
-            r.raise_for_status()
-            with dst.open("wb") as fh:
-                for chunk in r.iter_content(chunk_size=1024 * 512):
-                    if chunk:
-                        fh.write(chunk)
+        last_err: Exception | None = None
+        for attempt in range(4):
+            proc = run_cmd(
+                ["curl", "-fL", "--retry", "5", "--retry-delay", "2", "-C", "-", "-o", str(part), url],
+                timeout=240,
+            )
+            if proc.returncode == 0 and part.exists() and part.stat().st_size >= min_bytes:
+                part.replace(dst)
+                break
+            last_err = RuntimeError(f"curl failed ({proc.returncode}): {(proc.stderr or '')[-180:]}")
+            time.sleep(2 * (attempt + 1))
+        if not dst.exists() or dst.stat().st_size < min_bytes:
+            raise RuntimeError(f"Failed to download {dst.name}: {last_err}")
     return ckpt_root / "checkpoints_v2"
 
 
