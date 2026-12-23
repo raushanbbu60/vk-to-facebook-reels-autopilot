@@ -28,11 +28,11 @@ HTTP_HEADERS = {
 GEMINI_MODELS = [
     "gemini-flash-lite-latest",
     "gemini-flash-latest",
-    "gemini-2.5-flash",
 ]
 GROQ_CHAT_MODELS = [
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
 ]
 WHISPER_HALLUCINATIONS = (
     "субтитры сделал",
@@ -383,10 +383,44 @@ def parse_json_array(raw_text: str) -> list[dict[str, Any]] | None:
         return None
 
 
+def summarize_video_scenes(keyframes: list[tuple[float, str]], gemini_key: str | None) -> str:
+    """One fast multimodal pass over keyframes to capture exact visual actions & objects per timestamp."""
+    if not gemini_key or not keyframes:
+        return ""
+    parts: list[dict[str, Any]] = []
+    for ts, b64 in keyframes[:6]:
+        parts.append({"text": f"[{ts}s]"})
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+    parts.append(
+        {
+            "text": (
+                "Briefly list what the female creator is visibly doing or holding at each timestamp in plain English "
+                "(e.g. '0-8s: holding black mini skirt and feather boa; 8-18s: pinning boa...'). Keep under 120 words."
+            )
+        }
+    )
+    for model in GEMINI_MODELS:
+        try:
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
+                json={"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.2}},
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if txt:
+                    print(f"[dub] Visual scene summary captured via {model}")
+                    return txt
+        except Exception as exc:
+            print(f"[warn] Scene summary ({model}) skipped: {exc}", file=sys.stderr)
+    return ""
+
+
 def _translate_phrase_batch(
     batch: list[dict[str, Any]],
     full_context_lines: list[str],
-    keyframes: list[tuple[float, str]],
+    scene_summary: str,
     post_context: str,
     gemini_key: str | None,
     groq_key: str | None,
@@ -405,7 +439,7 @@ def _translate_phrase_batch(
 
     prompt = (
         "You are an American female lifestyle/fashion/home creator dubbing Marina Brooks' video into native US English.\n"
-        "You have her video keyframes (with timestamps), full transcript context, and exact phrase start/end timestamps.\n\n"
+        "You have the visual scene timeline, full story context, and exact phrase start/end timestamps.\n\n"
         "CRITICAL LIP & SCENE SYNC RULES:\n"
         "1. Every phrase idx N MUST match both the exact Russian meaning AND the visual object/action at start..end.\n"
         "2. Strictly match target_words (+/- 1 word) so the spoken English finishes AT THE EXACT MOMENT Marina closes her mouth at 'end'!\n"
@@ -414,7 +448,8 @@ def _translate_phrase_batch(
         f"5. Return ONLY a valid JSON array of EXACTLY {len(batch)} items: "
         '[{"idx": 0, "en": "..."}, ...]\n\n'
         f"Post info: {post_context or 'Lifestyle / fashion / home vlog'}\n"
-        f"Full video Russian story context: {' '.join(full_context_lines)[:1500]}\n"
+        f"Visual scenes: {scene_summary or 'Creator speaking on camera and demonstrating items'}\n"
+        f"Full Russian story context: {' '.join(full_context_lines)[:1500]}\n"
         f"Timed phrases to adapt:\n{json.dumps(payload, ensure_ascii=False)}"
     )
 
@@ -435,23 +470,17 @@ def _translate_phrase_batch(
         return None
 
     if gemini_key:
-        parts: list[dict[str, Any]] = []
-        for ts, b64 in keyframes:
-            parts.append({"text": f"[Video frame at {ts}s]"})
-            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
-        parts.append({"text": prompt})
-
         for model in GEMINI_MODELS:
-            for attempt in range(3):
+            for attempt in range(2):
                 try:
                     resp = requests.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                         headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
                         json={
-                            "contents": [{"parts": parts}],
+                            "contents": [{"parts": [{"text": prompt}]}],
                             "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"},
                         },
-                        timeout=40,
+                        timeout=30,
                     )
                     if resp.status_code == 200:
                         txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -463,12 +492,12 @@ def _translate_phrase_batch(
                         break
                     print(f"[warn] Gemini ({model}) HTTP {resp.status_code}", file=sys.stderr)
                     if resp.status_code in (429, 500, 503):
-                        time.sleep(2 * (attempt + 1))
+                        time.sleep(1.5 * (attempt + 1))
                         continue
                     break
                 except Exception as exc:
                     print(f"[warn] Gemini ({model}) error: {exc}", file=sys.stderr)
-                    time.sleep(1.5 * (attempt + 1))
+                    time.sleep(1.0)
 
     if groq_key:
         for model in GROQ_CHAT_MODELS:
@@ -482,7 +511,7 @@ def _translate_phrase_batch(
                             "temperature": 0.25,
                             "messages": [{"role": "user", "content": prompt}],
                         },
-                        timeout=45,
+                        timeout=35,
                     )
                     if resp.status_code == 200:
                         txt = resp.json()["choices"][0]["message"]["content"]
@@ -494,30 +523,22 @@ def _translate_phrase_batch(
                         break
                     print(f"[warn] Groq ({model}) HTTP {resp.status_code}: {resp.text[:140]}", file=sys.stderr)
                     if resp.status_code in (429, 500, 503):
-                        time.sleep(2 * (attempt + 1))
+                        time.sleep(1.5 * (attempt + 1))
                         continue
                     break
                 except Exception as exc:
                     print(f"[warn] Groq ({model}) error: {exc}", file=sys.stderr)
 
-    # Reliable batch fallback: translate joined numbered lines in ONE GoogleTranslator call (avoids 429 rate-limit)
+    # Single-request batch fallback (no rate-limit loop)
     from deep_translator import GoogleTranslator
 
     gt = GoogleTranslator(source="ru", target="en")
-    out: list[str] = []
-    for p in batch:
-        tr = ""
-        for att in range(3):
-            try:
-                time.sleep(0.9 + att * 1.5)
-                tr = re.sub(r"[А-Яа-яЁё]+", "", gt.translate(p["ru"]) or "").strip()
-                if tr:
-                    break
-            except Exception as exc:
-                print(f"[warn] GoogleTranslator retry ({att + 1}/3): {exc}", file=sys.stderr)
-                time.sleep(2.5 * (att + 1))
-        out.append(tr or "Just look at this.")
-    return out
+    try:
+        translated = gt.translate_batch([p["ru"] for p in batch])
+        return [re.sub(r"[А-Яа-яЁё]+", "", str(t or "")).strip() or "Check this out." for t in translated]
+    except Exception as exc:
+        print(f"[warn] translate_batch failed: {exc}", file=sys.stderr)
+        return ["Check this out." for _ in batch]
 
 
 def translate_phrases_lip_synced(
@@ -527,12 +548,13 @@ def translate_phrases_lip_synced(
     gemini_key: str | None,
     groq_key: str | None,
 ) -> list[str]:
+    scene_summary = summarize_video_scenes(keyframes, gemini_key)
     full_lines = [p["ru"] for p in phrases]
     results: list[str] = []
     batch_size = 10
     for offset in range(0, len(phrases), batch_size):
         batch = phrases[offset : offset + batch_size]
-        results.extend(_translate_phrase_batch(batch, full_lines, keyframes, post_context, gemini_key, groq_key))
+        results.extend(_translate_phrase_batch(batch, full_lines, scene_summary, post_context, gemini_key, groq_key))
     return results
 
 
