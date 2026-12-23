@@ -1,0 +1,67 @@
+name: Test Marina Dub Samples (No FB Upload)
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Number of spoken Marina samples to dub"
+        required: false
+        default: "2"
+
+jobs:
+  dub-samples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Cache OpenVoice and audio-separator models
+        uses: actions/cache@v4
+        with:
+          path: /tmp/openvoice_cache
+          key: marina-dub-models-v1-${{ runner.os }}
+
+      - name: Install system ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1
+
+      - name: Install Python dependencies (CPU-only Torch + OpenVoice V2 + Edge-TTS + audio-separator)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 torchaudio==2.5.1
+          pip install requests yt-dlp edge-tts deep-translator soundfile "numpy>=2" scipy "librosa>=0.10" onnxruntime "audio-separator[cpu]" eng_to_ipa inflect unidecode pypinyin cn2an jieba
+          pip install --no-deps git+https://github.com/myshell-ai/OpenVoice.git
+
+      - name: Generate 2 Dubbed Samples (NO Facebook Upload)
+        env:
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENVOICE_CACHE_DIR: /tmp/openvoice_cache
+        run: |
+          python -m py_compile marina_dub.py
+          python marina_dub.py --sample-test --out-dir samples_out --count "${{ inputs.count || '2' }}"
+          ls -lh samples_out/
+
+      - name: Print dubbing report
+        if: always()
+        run: |
+          if [ -f samples_out/dub_report.json ]; then
+            cat samples_out/dub_report.json
+          fi
+
+      - name: Upload dubbed sample videos as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: marina-dub-samples
+          path: samples_out/
+          retention-days: 7
