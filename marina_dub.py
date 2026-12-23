@@ -116,7 +116,11 @@ class KokoroFemaleVoiceEngine:
         self.voice_style = (0.72 * v_heart + 0.28 * v_bella).astype(np.float32)
 
     def synthesize(self, text: str, out_wav: Path, speed: float = 1.0) -> float:
-        samples, sr = self.kokoro.create(text, voice=self.voice_style, speed=speed, lang="en-us")
+        clean_txt = re.sub(r"[^A-Za-z0-9\s.,!?'\"-]", " ", text or "").strip() or "Look at this."
+        try:
+            samples, sr = self.kokoro.create(clean_txt, voice=self.voice_style, speed=speed, lang="en-us")
+        except Exception:
+            samples, sr = self.kokoro.create("Check this out.", voice=self.voice_style, speed=speed, lang="en-us")
         arr = np.asarray(samples, dtype=np.float32).ravel()
         raw_wav = out_wav.with_name(out_wav.stem + "_raw.wav")
         sf.write(str(raw_wav), arr, int(sr))
@@ -829,7 +833,12 @@ def dub_marina_video(
         _, speech_stats = is_spoken_russian_reel(phrases)
 
         keyframes = extract_visual_keyframes(raw_video, video_dur, wdir)
-        en_texts = translate_phrases_lip_synced(phrases, keyframes, context_text, gemini_key, groq_key)
+        scene_summary = summarize_video_scenes(keyframes, gemini_key)
+        full_lines = [p["ru"] for p in phrases]
+        en_texts: list[str] = []
+        for offset in range(0, len(phrases), 10):
+            batch = phrases[offset : offset + 10]
+            en_texts.extend(_translate_phrase_batch(batch, full_lines, scene_summary, context_text, gemini_key, groq_key))
         active_engine = engine if engine is not None else KokoroFemaleVoiceEngine(cache_dir=cache_root)
         dub_wav, ph_stats = render_kokoro_lip_cadence_track(phrases, en_texts, video_dur, wdir, active_engine)
         mix_creator_bgm_and_render(raw_video, dub_wav, inst_wav, vocals_wav, phrases, video_dur, out_mp4)
@@ -837,6 +846,8 @@ def dub_marina_video(
             "dubbed": True,
             "voice_engine": "kokoro-82M-onnx (0.72 af_heart + 0.28 af_bella)",
             "bgm_source": f"Creator original BGM isolated via {BGM_SPLITTER_MODEL}",
+            "scene_summary": scene_summary,
+            "en_script": " ".join(en_texts),
             "speech_stats": speech_stats,
             "phrases": ph_stats,
         }

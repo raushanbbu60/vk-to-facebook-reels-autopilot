@@ -16,11 +16,15 @@ MAX_IDS_PER_ROUTE = 300
 
 GEMINI_MODELS = [
     "gemini-flash-lite-latest",
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash-lite",
     "gemini-flash-latest",
-    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
 ]
+GROQ_CHAT_MODELS = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+]
+MARINA_DUB_ROUTES = {"izmesteva_marina"}
 
 HTTP_HEADERS = {
     "User-Agent": (
@@ -401,6 +405,8 @@ def apply_light_ffmpeg_edit(raw_path: Path, work_dir: Path) -> tuple[Path, dict[
         "-1",
         "-map_chapters",
         "-1",
+        "-fflags",
+        "+bitexact",
         "-vf",
         vf,
         "-c:v",
@@ -462,16 +468,24 @@ def clean_caption_text(raw: str) -> str:
     return text.strip()
 
 
-def generate_english_caption(item: dict[str, Any], gemini_key: str | None, secrets: list[str]) -> str:
+def generate_english_caption(
+    item: dict[str, Any],
+    gemini_key: str | None,
+    secrets: list[str],
+    groq_key: str | None = None,
+    dub_context: str | None = None,
+) -> str:
     source_parts = []
     if item.get("title") and not item["title"].startswith("Clip by "):
         source_parts.append(item["title"])
     if item.get("description"):
         source_parts.append(item["description"])
+    if dub_context:
+        source_parts.append(f"Video audio/scene context: {dub_context}")
     source_text = "\n".join(source_parts).strip()
 
     prompt = (
-        "Write a Facebook Reels/Post caption in natural, engaging 100% English.\n"
+        "Write a Facebook Reels/Post caption in natural, engaging 100% English for a Tier-1 US/UK audience.\n"
         "Requirements:\n"
         "- 1 to 2 short lines describing the moment/mood based on the input.\n"
         "- Followed by a blank line and 5 to 8 relevant English hashtags.\n"
@@ -479,7 +493,7 @@ def generate_english_caption(item: dict[str, Any], gemini_key: str | None, secre
         "NO spammy claims, NO URLs, NO @handles, NO Russian or Cyrillic characters.\n"
         "- Return ONLY the final caption and hashtags, nothing else.\n\n"
         f"Media type: {'Short vertical clip' if item.get('is_clip') else item.get('kind', 'video')}\n"
-        f"Original Russian text: {source_text or '(No caption text provided; write a warm, relatable everyday countryside/home life moment caption.)'}"
+        f"Content context: {source_text or '(No caption text provided; write a warm, relatable everyday lifestyle/home life moment caption.)'}"
     )
 
     if gemini_key:
@@ -507,6 +521,23 @@ def generate_english_caption(item: dict[str, Any], gemini_key: str | None, secre
                     print(f"[warn] Gemini {model} failed: {redact_secrets(str(exc), secrets)}", file=sys.stderr)
                     break
 
+    if groq_key:
+        for model in GROQ_CHAT_MODELS:
+            try:
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                    json={"model": model, "temperature": 0.4, "messages": [{"role": "user", "content": prompt}]},
+                    timeout=25,
+                )
+                if resp.status_code == 200:
+                    cand = resp.json()["choices"][0]["message"]["content"]
+                    cleaned = clean_caption_text(cand)
+                    if cleaned and len(cleaned) >= 12:
+                        return cleaned[:1900]
+            except Exception as exc:
+                print(f"[warn] Groq caption {model} failed: {redact_secrets(str(exc), secrets)}", file=sys.stderr)
+
     # Fallback: deep-translator + clean English hashtags
     translated = ""
     if source_text:
@@ -518,8 +549,8 @@ def generate_english_caption(item: dict[str, Any], gemini_key: str | None, secre
             print(f"[warn] deep-translator fallback error: {exc}", file=sys.stderr)
     cleaned_en = clean_caption_text(translated)
     if not cleaned_en:
-        cleaned_en = "Cozy everyday moments in the countryside."
-    hashtags = "#CozyLife #CountrysideVibes #DailyMoments #HomeLife #SimpleJoys #PeacefulLiving"
+        cleaned_en = "Cozy everyday lifestyle moments."
+    hashtags = "#EverydayStyle #LifestyleVibes #DailyMoments #HomeLife #SimpleJoys #CozyLiving"
     return f"{cleaned_en}\n\n{hashtags}"[:1900]
 
 
@@ -614,6 +645,30 @@ def publish_facebook_video(page_id: str, page_token: str, video_path: Path, capt
     return str(data.get("id") or "published")
 
 
+def sanitize_photo_strip_metadata(raw_bytes: bytes, out_path: Path) -> Path:
+    """Re-encode image as brand-new RGB JPEG with subtle visual polish and 100% EXIF/XMP/metadata stripped."""
+    try:
+        from PIL import Image, ImageEnhance, ImageOps
+
+        in_tmp = out_path.with_name("raw_in.bin")
+        in_tmp.write_bytes(raw_bytes)
+        with Image.open(in_tmp) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im = ImageEnhance.Contrast(im).enhance(1.03)
+            im = ImageEnhance.Color(im).enhance(1.05)
+            # Copy pixel data into a fresh Image instance so zero metadata/info blocks survive
+            clean = Image.new("RGB", im.size)
+            clean.paste(im)
+            clean.save(out_path, format="JPEG", quality=95, optimize=True)
+        in_tmp.unlink(missing_ok=True)
+        if out_path.exists() and out_path.stat().st_size > 0:
+            return out_path
+    except Exception as exc:
+        print(f"[warn] Pillow metadata strip fallback: {exc}", file=sys.stderr)
+    out_path.write_bytes(raw_bytes)
+    return out_path
+
+
 def fb_upload_single_photo(
     page_id: str,
     page_token: str,
@@ -622,38 +677,24 @@ def fb_upload_single_photo(
     published: bool,
     secrets: list[str],
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {"url": photo_url, "access_token": page_token}
-    if not published:
-        payload["published"] = "false"
-    if caption is not None:
-        payload["caption"] = caption
-    try:
-        return fb_post(
-            f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/photos",
-            secrets,
-            data=payload,
-            timeout=60,
-        )
-    except Exception:
-        # Fallback if VK CDN rejects Meta's server-side URL fetcher: download locally and upload binary
-        img_resp = requests.get(photo_url, headers=HTTP_HEADERS, timeout=30)
-        img_resp.raise_for_status()
-        with tempfile.TemporaryDirectory(prefix="vk_img_") as td:
-            img_path = Path(td) / "photo.jpg"
-            img_path.write_bytes(img_resp.content)
-            form_data: dict[str, Any] = {"access_token": page_token}
-            if not published:
-                form_data["published"] = "false"
-            if caption is not None:
-                form_data["caption"] = caption
-            with img_path.open("rb") as fh:
-                return fb_post(
-                    f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/photos",
-                    secrets,
-                    data=form_data,
-                    files={"source": ("photo.jpg", fh, "image/jpeg")},
-                    timeout=60,
-                )
+    """Always download, strip 100% EXIF/metadata, and binary-upload fresh JPEG so FB treats it as brand-new media."""
+    img_resp = requests.get(photo_url, headers=HTTP_HEADERS, timeout=30)
+    img_resp.raise_for_status()
+    with tempfile.TemporaryDirectory(prefix="vk_img_") as td:
+        img_path = sanitize_photo_strip_metadata(img_resp.content, Path(td) / "clean_photo.jpg")
+        form_data: dict[str, Any] = {"access_token": page_token}
+        if not published:
+            form_data["published"] = "false"
+        if caption is not None:
+            form_data["caption"] = caption
+        with img_path.open("rb") as fh:
+            return fb_post(
+                f"https://graph.facebook.com/{FB_GRAPH_VERSION}/{page_id}/photos",
+                secrets,
+                data=form_data,
+                files={"source": ("photo.jpg", fh, "image/jpeg")},
+                timeout=60,
+            )
 
 
 def publish_facebook_photos(page_id: str, page_token: str, photo_urls: list[str], caption: str, secrets: list[str]) -> str:
@@ -707,6 +748,8 @@ def deliver_item(
     vk_token: str,
     gemini_key: str | None,
     secrets: list[str],
+    groq_key: str | None = None,
+    engine_holder: dict[str, Any] | None = None,
 ) -> None:
     page_id = str(route["fb_page_id"]).strip()
     raw_page_token = str(route["fb_page_token"]).strip()
@@ -715,24 +758,69 @@ def deliver_item(
     enrich_video_text(item, vk_token, secrets)
     if item.get("restricted"):
         raise VideoUnavailableError(f"Video {item['id']} is restricted by its creator on VK.")
-    caption = generate_english_caption(item, gemini_key, secrets)
 
     if item["kind"] == "photo":
+        caption = generate_english_caption(item, gemini_key, secrets, groq_key=groq_key)
         fb_id = publish_facebook_photos(page_id, page_token, item["photo_urls"], caption, secrets)
-        print(f"[ok] [{route['name']}] published photo post {item['id']} -> FB {fb_id}")
+        print(f"[ok] [{route['name']}] published metadata-wiped photo post {item['id']} -> FB {fb_id}")
         return
+
+    route_name = str(route.get("name") or "").strip()
+    use_marina_dub = (route_name in MARINA_DUB_ROUTES or bool(route.get("enable_dubbing"))) and bool(groq_key)
 
     with tempfile.TemporaryDirectory(prefix="vk_fb_") as tmp:
         work_dir = Path(tmp)
         raw_video = download_video(item, work_dir)
-        edited_video, meta = apply_light_ffmpeg_edit(raw_video, work_dir)
+        edited_video: Path | None = None
+        dub_context: str | None = None
+        dub_mode = "original"
+
+        if use_marina_dub:
+            try:
+                from marina_dub import KokoroFemaleVoiceEngine, dub_marina_video
+
+                if engine_holder is not None and "kokoro" not in engine_holder:
+                    engine_holder["kokoro"] = KokoroFemaleVoiceEngine()
+                active_engine = engine_holder.get("kokoro") if engine_holder is not None else None
+                dub_out = work_dir / "dubbed_edited.mp4"
+                ctx_text = " | ".join(
+                    x for x in (item.get("title"), item.get("description")) if x and not x.startswith("Clip by ")
+                )
+                dub_res = dub_marina_video(
+                    raw_video=raw_video,
+                    out_mp4=dub_out,
+                    context_text=ctx_text,
+                    groq_key=groq_key or "",
+                    gemini_key=gemini_key,
+                    engine=active_engine,
+                )
+                if dub_res.get("dubbed") and dub_out.exists() and dub_out.stat().st_size > 0:
+                    edited_video = dub_out
+                    dub_mode = "dubbed_kokoro"
+                    parts = [dub_res.get("scene_summary") or "", dub_res.get("en_script") or ""]
+                    dub_context = " ".join(p for p in parts if p).strip()[:900] or None
+                    print(f"[info] [{route_name}] Dubbed {item['id']} cleanly (Creator BGM + Kokoro-82M)")
+                else:
+                    print(f"[info] [{route_name}] {item['id']} classified '{dub_res.get('reason')}'; keeping original music + edit")
+            except Exception as exc:
+                print(
+                    f"[warn] [{route_name}] Marina dub fallback to standard edit for {item['id']}: {redact_secrets(str(exc), secrets)}",
+                    file=sys.stderr,
+                )
+
+        if edited_video is None:
+            edited_video, meta = apply_light_ffmpeg_edit(raw_video, work_dir)
+        else:
+            meta = probe_media(edited_video)
+
+        caption = generate_english_caption(item, gemini_key, secrets, groq_key=groq_key, dub_context=dub_context)
         dur = meta["duration"] or float(item.get("duration") or 0)
         size_mb = edited_video.stat().st_size / (1024 * 1024)
 
         if dur <= 90.0:
             try:
                 fb_id = publish_facebook_reel(page_id, page_token, edited_video, caption, secrets)
-                print(f"[ok] [{route['name']}] published Reel {item['id']} ({size_mb:.2f} MB, {dur:.1f}s) -> FB {fb_id}")
+                print(f"[ok] [{route['name']}] published Reel {item['id']} [{dub_mode}] ({size_mb:.2f} MB, {dur:.1f}s) -> FB {fb_id}")
                 return
             except Exception as exc:
                 print(
@@ -741,7 +829,7 @@ def deliver_item(
                 )
 
         fb_id = publish_facebook_video(page_id, page_token, edited_video, caption, secrets)
-        print(f"[ok] [{route['name']}] published Video {item['id']} ({size_mb:.2f} MB, {dur:.1f}s) -> FB {fb_id}")
+        print(f"[ok] [{route['name']}] published Video {item['id']} [{dub_mode}] ({size_mb:.2f} MB, {dur:.1f}s) -> FB {fb_id}")
 
 
 def load_state(path: Path) -> dict[str, list[str]]:
@@ -771,6 +859,8 @@ def process_route(
     gemini_key: str | None,
     force_test_latest: bool,
     secrets: list[str],
+    groq_key: str | None = None,
+    engine_holder: dict[str, Any] | None = None,
 ) -> None:
     name = str(route["name"]).strip()
     vk_token = (route.get("vk_token") or default_vk_token or "").strip()
@@ -787,7 +877,7 @@ def process_route(
         video_items = [it for it in items if it["kind"] == "video"]
         target_item = video_items[-1] if video_items else items[-1]
         print(f"[info] [{name}] force_test_latest: publishing newest item {target_item['id']} and marking {len(items)} seen.")
-        deliver_item(route, target_item, vk_token, gemini_key, secrets)
+        deliver_item(route, target_item, vk_token, gemini_key, secrets, groq_key=groq_key, engine_holder=engine_holder)
         merged = list(dict.fromkeys([*route_ids, *[it["id"] for it in items]]))
         state_routes[name] = merged[-MAX_IDS_PER_ROUTE:]
         save_state(posted_path, state_routes)
@@ -796,7 +886,7 @@ def process_route(
     if not route_ids:
         newest = items[-1]
         print(f"[info] [{name}] First-run bootstrap: delivering {newest['id']} and marking {len(items) - 1} older seen.")
-        deliver_item(route, newest, vk_token, gemini_key, secrets)
+        deliver_item(route, newest, vk_token, gemini_key, secrets, groq_key=groq_key, engine_holder=engine_holder)
         ordered_ids = [it["id"] for it in items if it["id"] != newest["id"]] + [newest["id"]]
         state_routes[name] = ordered_ids[-MAX_IDS_PER_ROUTE:]
         save_state(posted_path, state_routes)
@@ -810,7 +900,7 @@ def process_route(
     print(f"[info] [{name}] Found {len(unseen)} new item(s).")
     for item in unseen:
         try:
-            deliver_item(route, item, vk_token, gemini_key, secrets)
+            deliver_item(route, item, vk_token, gemini_key, secrets, groq_key=groq_key, engine_holder=engine_holder)
         except VideoUnavailableError as exc:
             print(f"[warn] [{name}] Skipping restricted/unavailable item {item['id']}: {redact_secrets(str(exc), secrets)}", file=sys.stderr)
         route_ids.append(item["id"])
@@ -822,6 +912,7 @@ def main() -> int:
     raw_routes = os.environ.get("ROUTES_JSON", "").strip()
     default_vk_token = os.environ.get("VK_TOKEN", "").strip() or None
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip() or None
     force_test_latest = os.environ.get("FORCE_TEST_LATEST", "").strip().lower() in ("1", "true", "yes")
     posted_path = Path(os.environ.get("POSTED_IDS_FILE", Path(__file__).resolve().parent / "posted_ids.json"))
 
@@ -834,9 +925,10 @@ def main() -> int:
         print("Error: ROUTES_JSON must be a non-empty JSON array.", file=sys.stderr)
         return 1
 
-    secrets = collect_secrets(routes, [default_vk_token, gemini_key])
+    secrets = collect_secrets(routes, [default_vk_token, gemini_key, groq_key])
     state = load_state(posted_path)
     state_routes = state["routes"]
+    engine_holder: dict[str, Any] = {}
 
     had_error = False
     for route in routes:
@@ -852,6 +944,8 @@ def main() -> int:
                 gemini_key=gemini_key,
                 force_test_latest=force_test_latest,
                 secrets=secrets,
+                groq_key=groq_key,
+                engine_holder=engine_holder,
             )
         except Exception as exc:
             had_error = True
