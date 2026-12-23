@@ -16,10 +16,8 @@ import soundfile as sf
 VK_API_VERSION = "5.199"
 KOKORO_MODEL_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
 KOKORO_VOICES_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
-CC0_BGM_URLS = [
-    "https://archive.org/download/2NightsbetterQuality/4.mp3",
-    "https://archive.org/download/Cast44/Cast.mp3",
-]
+BGM_SPLITTER_MODEL = "UVR-MDX-NET-Inst_HQ_3.onnx"
+
 HTTP_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -28,10 +26,10 @@ HTTP_HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-flash-latest",
-    "gemini-2.5-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash-lite",
+    "gemini-flash-latest",
 ]
 GROQ_CHAT_MODELS = [
     "llama-3.3-70b-versatile",
@@ -99,55 +97,13 @@ def _download_with_curl(url: str, dst: Path, min_bytes: int) -> Path:
 def ensure_kokoro_assets(cache_dir: Path) -> tuple[Path, Path]:
     model_path = cache_dir / "kokoro-v1.0.onnx"
     voices_path = cache_dir / "voices-v1.0.bin"
-    print("[dub] Ensuring Kokoro-82M ONNX model & voice pack ...")
     _download_with_curl(KOKORO_MODEL_URL, model_path, min_bytes=200_000_000)
     _download_with_curl(KOKORO_VOICES_URL, voices_path, min_bytes=10_000_000)
     return model_path, voices_path
 
 
-def ensure_cozy_bgm(cache_dir: Path, work_dir: Path) -> Path:
-    bgm_cache = cache_dir / "cozy_bgm.mp3"
-    if not bgm_cache.exists() or bgm_cache.stat().st_size < 100_000:
-        for url in CC0_BGM_URLS:
-            try:
-                print(f"[dub] Caching CC0 warm acoustic BGM from {url} ...")
-                _download_with_curl(url, bgm_cache, min_bytes=100_000)
-                break
-            except Exception as exc:
-                print(f"[warn] CC0 BGM download failed ({url}): {exc}", file=sys.stderr)
-
-    if bgm_cache.exists() and bgm_cache.stat().st_size >= 100_000:
-        return bgm_cache
-
-    # Offline clean warm ambient pad fallback (never fails)
-    pad_wav = work_dir / "warm_pad.wav"
-    run_cmd(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=174.61:d=40,volume=0.25",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=220.00:d=40,volume=0.20",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=261.63:d=40,volume=0.18",
-            "-filter_complex",
-            "[0:a][1:a][2:a]amix=inputs=3,lowpass=f=700,afade=t=in:d=2,afade=t=out:st=38:d=2",
-            str(pad_wav),
-        ],
-        timeout=30,
-    )
-    return pad_wav
-
-
 class KokoroFemaleVoiceEngine:
-    """Fast CPU ONNX Kokoro-82M voice synthesizer blended for warm, natural American female Marina persona."""
+    """Natural American female Kokoro-82M voice synthesizer blended specifically for Marina's warm tone."""
 
     def __init__(self, cache_dir: Path | None = None):
         from kokoro_onnx import Kokoro
@@ -156,17 +112,15 @@ class KokoroFemaleVoiceEngine:
         model_path, voices_path = ensure_kokoro_assets(self.cache_dir)
         self.kokoro = Kokoro(str(model_path), str(voices_path))
         self.sr = 24000
-        # Warm natural expressive blend: 72% af_heart (warm/natural) + 28% af_bella (bright/engaging)
         v_heart = self.kokoro.get_voice_style("af_heart")
         v_bella = self.kokoro.get_voice_style("af_bella")
         self.voice_style = (0.72 * v_heart + 0.28 * v_bella).astype(np.float32)
 
-    def synthesize(self, text: str, out_wav: Path, speed: float = 1.02) -> float:
+    def synthesize(self, text: str, out_wav: Path, speed: float = 1.0) -> float:
         samples, sr = self.kokoro.create(text, voice=self.voice_style, speed=speed, lang="en-us")
         arr = np.asarray(samples, dtype=np.float32).ravel()
         raw_wav = out_wav.with_name(out_wav.stem + "_raw.wav")
         sf.write(str(raw_wav), arr, int(sr))
-        # Trim dead edge padding cleanly
         proc = run_cmd(
             [
                 "ffmpeg",
@@ -174,8 +128,8 @@ class KokoroFemaleVoiceEngine:
                 "-i",
                 str(raw_wav),
                 "-af",
-                "silenceremove=start_periods=1:start_duration=0.015:start_threshold=-45dB,"
-                "areverse,silenceremove=start_periods=1:start_duration=0.015:start_threshold=-45dB,areverse",
+                "silenceremove=start_periods=1:start_duration=0.012:start_threshold=-45dB,"
+                "areverse,silenceremove=start_periods=1:start_duration=0.012:start_threshold=-45dB,areverse",
                 "-ar",
                 str(self.sr),
                 "-ac",
@@ -191,15 +145,15 @@ class KokoroFemaleVoiceEngine:
         return len(trimmed) / float(self.sr)
 
 
-def transcribe_russian_raw_audio(raw_video: Path, groq_key: str, work_dir: Path) -> dict[str, Any]:
-    """Run fast Groq Whisper directly on raw video audio so quiet speech isn't lost by vocal splitters."""
-    probe_mp3 = work_dir / "raw_16k.mp3"
+def transcribe_russian_with_groq(audio_path: Path, groq_key: str, work_dir: Path, tag: str = "full") -> dict[str, Any]:
+    """Run Groq Whisper with word & segment timestamps."""
+    probe_mp3 = work_dir / f"probe_{tag}.mp3"
     proc = run_cmd(
-        ["ffmpeg", "-y", "-i", str(raw_video), "-vn", "-ar", "16000", "-ac", "1", "-b:a", "48k", str(probe_mp3)],
+        ["ffmpeg", "-y", "-i", str(audio_path), "-vn", "-ar", "16000", "-ac", "1", "-b:a", "48k", str(probe_mp3)],
         timeout=60,
     )
     if proc.returncode != 0 or not probe_mp3.exists():
-        raise RuntimeError("Failed to extract 16k MP3 for Whisper")
+        raise RuntimeError(f"Failed to prepare 16k MP3 ({tag})")
 
     last_err = ""
     for model in ("whisper-large-v3", "whisper-large-v3-turbo"):
@@ -209,14 +163,15 @@ def transcribe_russian_raw_audio(raw_video: Path, groq_key: str, work_dir: Path)
                     resp = requests.post(
                         "https://api.groq.com/openai/v1/audio/transcriptions",
                         headers={"Authorization": f"Bearer {groq_key}"},
-                        files={"file": ("raw_16k.mp3", fh, "audio/mpeg")},
-                        data={
-                            "model": model,
-                            "language": "ru",
-                            "temperature": "0.0",
-                            "response_format": "verbose_json",
-                            "timestamp_granularities[]": "segment",
-                        },
+                        files={"file": (probe_mp3.name, fh, "audio/mpeg")},
+                        data=[
+                            ("model", model),
+                            ("language", "ru"),
+                            ("temperature", "0.0"),
+                            ("response_format", "verbose_json"),
+                            ("timestamp_granularities[]", "word"),
+                            ("timestamp_granularities[]", "segment"),
+                        ],
                         timeout=90,
                     )
                 if resp.status_code == 200:
@@ -229,72 +184,173 @@ def transcribe_russian_raw_audio(raw_video: Path, groq_key: str, work_dir: Path)
             except Exception as exc:
                 last_err = str(exc)
                 time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Groq Whisper failed: {last_err}")
+    raise RuntimeError(f"Groq Whisper failed ({tag}): {last_err}")
 
 
-def build_natural_speaking_blocks(asr_data: dict[str, Any], video_dur: float) -> list[dict[str, Any]]:
-    """Keep all valid Russian speech, grouping adjacent clauses into natural smooth speaking turns."""
-    raw_segs = asr_data.get("segments") or []
-    cleaned: list[dict[str, Any]] = []
-    for seg in raw_segs:
-        text = (seg.get("text") or "").strip()
-        if not text:
-            continue
-        lower = text.lower()
-        if any(bad in lower for bad in WHISPER_HALLUCINATIONS):
-            continue
-        if float(seg.get("no_speech_prob") or 0.0) >= 0.85:
-            continue
-        if float(seg.get("avg_logprob") or 0.0) <= -1.85:
-            continue
-        if float(seg.get("compression_ratio") or 1.0) >= 2.6:
-            continue
-        ru_words = re.findall(r"[А-Яа-яЁё]{2,}", text)
-        if not ru_words:
-            continue
-        start = max(0.0, float(seg.get("start") or 0.0))
-        end = min(video_dur, float(seg.get("end") or start + 0.5))
-        if end - start < 0.2:
-            continue
-        cleaned.append({"start": start, "end": end, "ru": text, "words": len(ru_words)})
+def build_lip_tight_phrases(asr_data: dict[str, Any], video_dur: float, offset: float = 0.0) -> list[dict[str, Any]]:
+    """Build tight phrase blocks anchored to exact Whisper word-level speech boundaries for lip-cadence sync."""
+    words = asr_data.get("words") or []
+    segments = asr_data.get("segments") or []
 
-    # Group continuous talking phrases separated by short pauses (< 0.72s) up to ~9.5s for natural storytelling flow
-    blocks: list[dict[str, Any]] = []
-    for seg in cleaned:
-        if not blocks:
-            blocks.append(dict(seg))
+    # Filter hallucinated Whisper segments first to know banned time ranges
+    banned_ranges: list[tuple[float, float]] = []
+    valid_seg_texts: list[dict[str, Any]] = []
+    for seg in segments:
+        txt = (seg.get("text") or "").strip()
+        lower = txt.lower()
+        if any(bad in lower for bad in WHISPER_HALLUCINATIONS) or float(seg.get("no_speech_prob") or 0.0) >= 0.94:
+            banned_ranges.append((float(seg.get("start") or 0.0), float(seg.get("end") or 0.0)))
             continue
-        prev = blocks[-1]
-        gap = seg["start"] - prev["end"]
-        combined_dur = seg["end"] - prev["start"]
-        if gap < 0.72 and combined_dur <= 9.5:
-            prev["end"] = seg["end"]
-            prev["ru"] = f"{prev['ru'].rstrip()} {seg['ru'].lstrip()}"
-            prev["words"] += seg["words"]
-        else:
-            blocks.append(dict(seg))
+        if re.search(r"[А-Яа-яЁё]{2,}", txt):
+            s0 = max(0.0, float(seg.get("start") or 0.0) + offset)
+            e0 = min(video_dur, float(seg.get("end") or s0 + 0.4) + offset)
+            if e0 - s0 >= 0.2:
+                valid_seg_texts.append({"start": s0, "end": e0, "ru": txt})
 
-    for i, blk in enumerate(blocks):
-        next_start = blocks[i + 1]["start"] if i + 1 < len(blocks) else video_dur
-        hard_end = min(video_dur - 0.05, next_start - 0.10)
-        # Allow tiny natural breath extension into silence if available, without ever colliding with next turn
-        slot_end = min(hard_end, blk["end"] + 0.45)
-        slot_end = max(slot_end, min(hard_end, blk["end"]))
-        blk["slot_end"] = round(max(blk["start"] + 0.65, slot_end), 3)
-        blk["slot_sec"] = round(max(0.65, blk["slot_end"] - blk["start"]), 3)
-        blk["target_words"] = max(2, int(round(blk["slot_sec"] * 2.35)))
-    return blocks
+    def _is_banned(ts: float) -> bool:
+        return any(a - 0.05 <= ts <= b + 0.05 for a, b in banned_ranges)
+
+    clean_words: list[dict[str, Any]] = []
+    for w in words:
+        wt = (w.get("word") or "").strip()
+        ws = max(0.0, float(w.get("start") or 0.0) + offset)
+        we = min(video_dur, float(w.get("end") or ws + 0.2) + offset)
+        if not wt or _is_banned((ws + we) / 2.0):
+            continue
+        clean_words.append({"word": wt, "start": ws, "end": max(ws + 0.08, we)})
+
+    phrases: list[dict[str, Any]] = []
+    if clean_words:
+        cur: list[dict[str, Any]] = []
+        for w in clean_words:
+            if not cur:
+                cur = [w]
+                continue
+            prev_w = cur[-1]
+            gap = w["start"] - prev_w["end"]
+            cur_dur = w["end"] - cur[0]["start"]
+            ends_punct = prev_w["word"].endswith((".", "!", "?", ";"))
+            ends_clause = prev_w["word"].endswith(",") and cur_dur >= 2.2
+            if gap >= 0.28 or ends_punct or ends_clause or cur_dur >= 4.2:
+                txt = " ".join(x["word"] for x in cur).strip()
+                if len(re.findall(r"[А-Яа-яЁё]{2,}", txt)) >= 1:
+                    phrases.append({"start": cur[0]["start"], "end": cur[-1]["end"], "ru": txt})
+                cur = [w]
+            else:
+                cur.append(w)
+        if cur:
+            txt = " ".join(x["word"] for x in cur).strip()
+            if len(re.findall(r"[А-Яа-яЁё]{2,}", txt)) >= 1:
+                phrases.append({"start": cur[0]["start"], "end": cur[-1]["end"], "ru": txt})
+    else:
+        phrases = valid_seg_texts
+
+    for p in phrases:
+        p["ru_words"] = len(re.findall(r"[А-Яа-яЁё]{2,}", p["ru"]))
+        p["exact_dur"] = round(max(0.45, p["end"] - p["start"]), 3)
+    return phrases
 
 
-def is_spoken_russian_reel(blocks: list[dict[str, Any]]) -> tuple[bool, dict[str, Any]]:
-    total_words = sum(b["words"] for b in blocks)
-    total_dur = sum(b["end"] - b["start"] for b in blocks)
-    ok = total_words >= 3 and total_dur >= 1.2 and len(blocks) >= 1
-    return ok, {"block_count": len(blocks), "ru_words": total_words, "speech_sec": round(total_dur, 2)}
+def separate_creator_bgm_and_vocals(orig_wav: Path, work_dir: Path, cache_dir: Path) -> tuple[Path, Path]:
+    """Use UVR-MDX-NET-Inst_HQ_3.onnx to isolate Marina's real BGM/ambience cleanly without vocal residue."""
+    sep_dir = work_dir / "stems"
+    sep_dir.mkdir(parents=True, exist_ok=True)
+    model_dir = cache_dir / "audio_separator"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.time()
+    proc = run_cmd(
+        [
+            "audio-separator",
+            str(orig_wav),
+            "--model_filename",
+            BGM_SPLITTER_MODEL,
+            "--output_dir",
+            str(sep_dir),
+            "--model_file_dir",
+            str(model_dir),
+            "--output_format",
+            "WAV",
+        ],
+        timeout=300,
+    )
+    if proc.returncode == 0:
+        wavs = list(sep_dir.glob("*.wav"))
+        vocals = next((p for p in wavs if "(Vocals)" in p.name), None)
+        inst = next((p for p in wavs if "(Instrumental)" in p.name), None)
+        if vocals and inst and vocals.stat().st_size > 1000 and inst.stat().st_size > 1000:
+            print(f"[dub] {BGM_SPLITTER_MODEL} separated creator BGM & vocals in {time.time() - t0:.1f}s")
+            return vocals, inst
+
+    print(f"[warn] {BGM_SPLITTER_MODEL} fallback: {(proc.stderr or proc.stdout)[-200:]}", file=sys.stderr)
+    inst_fb = work_dir / "inst_fallback.wav"
+    run_cmd(["ffmpeg", "-y", "-i", str(orig_wav), "-af", "lowpass=f=320,volume=0.35", str(inst_fb)], timeout=60)
+    return orig_wav, inst_fb if inst_fb.exists() else orig_wav
+
+
+def recover_missed_speech_gaps(
+    vocals_wav: Path,
+    phrases: list[dict[str, Any]],
+    video_dur: float,
+    groq_key: str,
+    work_dir: Path,
+) -> list[dict[str, Any]]:
+    """Audit isolated vocals stem for any >1.5s gap with speech energy that initial ASR skipped."""
+    vox, sr = sf.read(str(vocals_wav), dtype="float32")
+    if vox.ndim > 1:
+        vox = vox.mean(axis=1)
+
+    covered = sorted((p["start"], p["end"]) for p in phrases)
+    gaps: list[tuple[float, float]] = []
+    cursor = 0.0
+    for s, e in covered:
+        if s - cursor >= 1.6:
+            gaps.append((cursor, s))
+        cursor = max(cursor, e)
+    if video_dur - cursor >= 1.6:
+        gaps.append((cursor, video_dur))
+
+    recovered: list[dict[str, Any]] = []
+    for gi, (gs, ge) in enumerate(gaps):
+        i0, i1 = int(gs * sr), min(len(vox), int(ge * sr))
+        seg = vox[i0:i1]
+        if len(seg) < int(0.8 * sr):
+            continue
+        rms = float(np.sqrt(np.mean(seg**2)))
+        peak = float(np.max(np.abs(seg)))
+        if rms < 0.014 or peak < 0.08:
+            continue
+
+        slice_wav = work_dir / f"gap_{gi}.wav"
+        sf.write(str(slice_wav), seg, sr)
+        try:
+            gap_asr = transcribe_russian_with_groq(slice_wav, groq_key, work_dir, tag=f"gap_{gi}")
+            extra = build_lip_tight_phrases(gap_asr, video_dur, offset=gs)
+            if extra:
+                print(f"[dub] Recovered {len(extra)} missed spoken phrase(s) in {gs:.1f}s-{ge:.1f}s (rms={rms:.3f})")
+                recovered.extend(extra)
+        except Exception as exc:
+            print(f"[warn] Gap ASR ({gs:.1f}-{ge:.1f}) failed: {exc}", file=sys.stderr)
+
+    all_phrases = sorted([*phrases, *recovered], key=lambda x: (x["start"], x["end"]))
+    for i, p in enumerate(all_phrases):
+        next_start = all_phrases[i + 1]["start"] if i + 1 < len(all_phrases) else video_dur
+        hard_end = min(video_dur - 0.04, next_start - 0.06)
+        # Keep tight to exact lip end; allow max +0.20s soft landing if silence follows
+        p["slot_end"] = round(max(p["start"] + 0.45, min(hard_end, p["end"] + 0.18)), 3)
+        p["slot_sec"] = round(max(0.45, p["slot_end"] - p["start"]), 3)
+        p["target_words"] = max(2, int(round(p["exact_dur"] * 2.4)))
+    return all_phrases
+
+
+def is_spoken_russian_reel(phrases: list[dict[str, Any]]) -> tuple[bool, dict[str, Any]]:
+    total_words = sum(p["ru_words"] for p in phrases)
+    total_dur = sum(p["end"] - p["start"] for p in phrases)
+    ok = total_words >= 3 and total_dur >= 1.2 and len(phrases) >= 1
+    return ok, {"phrase_count": len(phrases), "ru_words": total_words, "speech_sec": round(total_dur, 2)}
 
 
 def extract_visual_keyframes(raw_video: Path, video_dur: float, work_dir: Path, max_frames: int = 8) -> list[tuple[float, str]]:
-    """Extract small visual keyframes with timestamps so Gemini sees what Marina is showing at each scene."""
     kf_dir = work_dir / "keyframes"
     kf_dir.mkdir(parents=True, exist_ok=True)
     count = min(max_frames, max(4, int(video_dur // 6)))
@@ -310,8 +366,7 @@ def extract_visual_keyframes(raw_video: Path, video_dur: float, work_dir: Path, 
             timeout=20,
         )
         if proc.returncode == 0 and jpg.exists() and jpg.stat().st_size > 1000:
-            b64 = base64.b64encode(jpg.read_bytes()).decode("ascii")
-            frames.append((ts, b64))
+            frames.append((ts, base64.b64encode(jpg.read_bytes()).decode("ascii")))
     return frames
 
 
@@ -329,39 +384,39 @@ def parse_json_array(raw_text: str) -> list[dict[str, Any]] | None:
         return None
 
 
-def _translate_batch_with_vision(
+def _translate_phrase_batch(
     batch: list[dict[str, Any]],
+    full_context_lines: list[str],
     keyframes: list[tuple[float, str]],
-    context_text: str,
+    post_context: str,
     gemini_key: str | None,
     groq_key: str | None,
 ) -> list[str]:
     payload = [
         {
             "idx": k,
-            "start": round(b["start"], 2),
-            "end": round(b["end"], 2),
-            "slot_sec": b["slot_sec"],
-            "target_words": b["target_words"],
-            "ru": b["ru"],
+            "start": round(p["start"], 2),
+            "end": round(p["end"], 2),
+            "exact_sec": p["exact_dur"],
+            "target_words": p["target_words"],
+            "ru": p["ru"],
         }
-        for k, b in enumerate(batch)
+        for k, p in enumerate(batch)
     ]
 
     prompt = (
-        "You are an American female lifestyle/fashion/home YouTuber & TikTok/Reels dubbing director.\n"
-        "You are looking at the creator's actual video keyframes (with timestamps) AND her Russian voiceover lines.\n"
-        "Rewrite each timed Russian block into 100% natural, warm, genuine spoken US English so it feels like "
-        "SHE originally filmed and spoke this video in English for a US/UK Tier-1 audience.\n\n"
-        "STRICT RULES:\n"
-        "1. Look at the keyframes near each block's timestamp so pronouns ('this', 'here', 'it') describe the exact visual item/action.\n"
-        "2. Stay close to target_words (+/- 2 words max) so the voice finishes comfortably inside slot_sec at normal relaxed human speed.\n"
-        "3. Use natural punctuation (commas, periods, slight natural flow) so TTS breathes naturally.\n"
-        "4. ZERO Russian or Cyrillic words, ZERO emojis, ZERO hashtags, ZERO stiff literal translations.\n"
-        f"5. Return ONLY a JSON array of EXACTLY {len(batch)} objects: "
+        "You are an American female lifestyle/fashion/home creator dubbing Marina Brooks' video into native US English.\n"
+        "You have her video keyframes (with timestamps), full transcript context, and exact phrase start/end timestamps.\n\n"
+        "CRITICAL LIP & SCENE SYNC RULES:\n"
+        "1. Every phrase idx N MUST match both the exact Russian meaning AND the visual object/action at start..end.\n"
+        "2. Strictly match target_words (+/- 1 word) so the spoken English finishes AT THE EXACT MOMENT Marina closes her mouth at 'end'!\n"
+        "3. Keep seamless conversational flow across consecutive phrases so it sounds like one natural human speaker, never robotic chunks.\n"
+        "4. ZERO Russian or Cyrillic words, ZERO emojis, ZERO hashtags.\n"
+        f"5. Return ONLY a valid JSON array of EXACTLY {len(batch)} items: "
         '[{"idx": 0, "en": "..."}, ...]\n\n'
-        f"Context: {context_text or 'Everyday lifestyle / fashion / home vlog'}\n"
-        f"Timed Russian blocks:\n{json.dumps(payload, ensure_ascii=False)}"
+        f"Post info: {post_context or 'Lifestyle / fashion / home vlog'}\n"
+        f"Full video Russian story context: {' '.join(full_context_lines)[:1500]}\n"
+        f"Timed phrases to adapt:\n{json.dumps(payload, ensure_ascii=False)}"
     )
 
     def _validate(parsed: list[dict[str, Any]] | None) -> list[str] | None:
@@ -394,7 +449,7 @@ def _translate_batch_with_vision(
                     headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
                     json={
                         "contents": [{"parts": parts}],
-                        "generationConfig": {"temperature": 0.3, "responseMimeType": "application/json"},
+                        "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"},
                     },
                     timeout=60,
                 )
@@ -402,10 +457,10 @@ def _translate_batch_with_vision(
                     txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                     validated = _validate(parse_json_array(txt))
                     if validated:
-                        print(f"[dub] Gemini ({model}) visual-synced {len(batch)} natural blocks")
+                        print(f"[dub] Gemini ({model}) lip-synced {len(batch)} phrases")
                         return validated
                 else:
-                    print(f"[warn] Gemini ({model}) HTTP {resp.status_code}: {resp.text[:140]}", file=sys.stderr)
+                    print(f"[warn] Gemini ({model}) HTTP {resp.status_code}", file=sys.stderr)
             except Exception as exc:
                 print(f"[warn] Gemini ({model}) error: {exc}", file=sys.stderr)
 
@@ -417,7 +472,7 @@ def _translate_batch_with_vision(
                     headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
                     json={
                         "model": model,
-                        "temperature": 0.3,
+                        "temperature": 0.25,
                         "messages": [{"role": "user", "content": prompt}],
                     },
                     timeout=60,
@@ -426,7 +481,7 @@ def _translate_batch_with_vision(
                     txt = resp.json()["choices"][0]["message"]["content"]
                     validated = _validate(parse_json_array(txt))
                     if validated:
-                        print(f"[dub] Groq ({model}) adapted {len(batch)} natural blocks")
+                        print(f"[dub] Groq ({model}) lip-synced {len(batch)} phrases")
                         return validated
             except Exception as exc:
                 print(f"[warn] Groq ({model}) error: {exc}", file=sys.stderr)
@@ -435,70 +490,73 @@ def _translate_batch_with_vision(
 
     gt = GoogleTranslator(source="ru", target="en")
     out: list[str] = []
-    for b in batch:
+    for p in batch:
         tr = ""
         for att in range(3):
             try:
                 time.sleep(0.4 + att * 1.2)
-                tr = re.sub(r"[А-Яа-яЁё]+", "", gt.translate(b["ru"]) or "").strip()
+                tr = re.sub(r"[А-Яа-яЁё]+", "", gt.translate(p["ru"]) or "").strip()
                 if tr:
                     break
             except Exception:
                 time.sleep(1.5 * (att + 1))
-        out.append(tr or "Look how nice this turned out.")
+        out.append(tr or "Look at this.")
     return out
 
 
-def translate_blocks_scene_locked(
-    blocks: list[dict[str, Any]],
+def translate_phrases_lip_synced(
+    phrases: list[dict[str, Any]],
     keyframes: list[tuple[float, str]],
-    context_text: str,
+    post_context: str,
     gemini_key: str | None,
     groq_key: str | None,
 ) -> list[str]:
+    full_lines = [p["ru"] for p in phrases]
     results: list[str] = []
     batch_size = 10
-    for offset in range(0, len(blocks), batch_size):
-        batch = blocks[offset : offset + batch_size]
-        results.extend(_translate_batch_with_vision(batch, keyframes, context_text, gemini_key, groq_key))
+    for offset in range(0, len(phrases), batch_size):
+        batch = phrases[offset : offset + batch_size]
+        results.extend(_translate_phrase_batch(batch, full_lines, keyframes, post_context, gemini_key, groq_key))
     return results
 
 
-def render_kokoro_voice_track(
-    blocks: list[dict[str, Any]],
+def render_kokoro_lip_cadence_track(
+    phrases: list[dict[str, Any]],
     en_texts: list[str],
     video_dur: float,
     work_dir: Path,
     engine: KokoroFemaleVoiceEngine,
 ) -> tuple[Path, list[dict[str, Any]]]:
-    """Synthesize smooth Kokoro-82M US Female audio locked to exact scene timestamps."""
-    seg_dir = work_dir / "kokoro_blocks"
+    """Synthesize Kokoro-82M US Female speech timed tightly to Marina's exact mouth/scene start & end."""
+    seg_dir = work_dir / "kokoro_phrases"
     seg_dir.mkdir(parents=True, exist_ok=True)
     sr = engine.sr
     canvas = np.zeros(int(round(video_dur * sr)), dtype=np.float32)
     stats: list[dict[str, Any]] = []
 
-    for i, (blk, en_text) in enumerate(zip(blocks, en_texts)):
-        blk_wav = seg_dir / f"blk_{i}.wav"
-        dur = engine.synthesize(en_text, blk_wav, speed=1.02)
+    for i, (p, en_text) in enumerate(zip(phrases, en_texts)):
+        p_wav = seg_dir / f"ph_{i}.wav"
+        dur = engine.synthesize(en_text, p_wav, speed=1.0)
 
-        # If slightly longer than slot_sec, regenerate inside Kokoro's neural prosody engine cleanly (max 1.15x)
-        if dur > blk["slot_sec"] * 1.04:
-            target_spd = min(1.16, max(1.03, 1.02 * (dur / max(0.4, blk["slot_sec"]))))
-            dur = engine.synthesize(en_text, blk_wav, speed=round(target_spd, 2))
+        # Match exact Russian phrase duration cleanly using Kokoro's neural speed (natural cadence, 0.92..1.18)
+        target_dur = p["exact_dur"]
+        if dur > target_dur * 1.06 or dur < target_dur * 0.78:
+            ratio = dur / max(0.35, target_dur)
+            neural_spd = min(1.18, max(0.92, ratio))
+            dur = engine.synthesize(en_text, p_wav, speed=round(neural_spd, 2))
 
-        # Safety micro-fit only if still slightly over hard slot boundary so zero overlap ever happens
-        if dur > blk["slot_sec"]:
-            fit_wav = seg_dir / f"blk_{i}_fit.wav"
-            ratio = min(1.15, max(1.01, dur / max(0.4, blk["slot_sec"])))
+        # Hard collision guard against next phrase start (slot_sec)
+        if dur > p["slot_sec"]:
+            fit_wav = seg_dir / f"ph_{i}_fit.wav"
+            ratio = min(1.18, max(1.01, dur / max(0.35, p["slot_sec"])))
             proc = run_cmd(
-                ["ffmpeg", "-y", "-i", str(blk_wav), "-af", f"atempo={ratio:.3f}", "-ar", str(sr), "-ac", "1", str(fit_wav)],
+                ["ffmpeg", "-y", "-i", str(p_wav), "-af", f"atempo={ratio:.3f}", "-ar", str(sr), "-ac", "1", str(fit_wav)],
                 timeout=30,
             )
             if proc.returncode == 0 and fit_wav.exists():
-                blk_wav = fit_wav
+                p_wav = fit_wav
 
-        audio, _ = sf.read(str(blk_wav), dtype="float32")
+        audio, _ = sf.read(str(p_wav), dtype="float32")
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         if len(audio) == 0:
@@ -507,14 +565,14 @@ def render_kokoro_voice_track(
         peak = float(np.max(np.abs(audio)))
         if peak > 0.01:
             audio = audio * (0.88 / peak)
-        fade_in = min(int(0.012 * sr), len(audio) // 4)
-        fade_out = min(int(0.018 * sr), len(audio) // 4)
+        fade_in = min(int(0.010 * sr), len(audio) // 4)
+        fade_out = min(int(0.015 * sr), len(audio) // 4)
         if fade_in > 0:
             audio[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
         if fade_out > 0:
             audio[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
 
-        idx0 = max(0, int(round(blk["start"] * sr)))
+        idx0 = max(0, int(round(p["start"] * sr)))
         max_len = min(len(audio), len(canvas) - idx0)
         if max_len > 0:
             canvas[idx0 : idx0 + max_len] += audio[:max_len]
@@ -522,10 +580,10 @@ def render_kokoro_voice_track(
         stats.append(
             {
                 "idx": i,
-                "start": round(blk["start"], 2),
-                "slot_sec": blk["slot_sec"],
+                "start": round(p["start"], 2),
+                "exact_dur": p["exact_dur"],
                 "actual_sec": round(len(audio) / float(sr), 2),
-                "ru": blk["ru"],
+                "ru": p["ru"],
                 "en": en_text,
             }
         )
@@ -534,7 +592,6 @@ def render_kokoro_voice_track(
     raw_track = work_dir / "dub_voice_raw.wav"
     sf.write(str(raw_track), canvas, sr)
 
-    # Studio warm vocal polish + ultra-subtle 12ms natural room presence
     polished_track = work_dir / "dub_voice_polished.wav"
     proc = run_cmd(
         [
@@ -561,47 +618,96 @@ def render_kokoro_voice_track(
     return raw_track, stats
 
 
-def mix_and_render_dubbed_video(
+def mix_creator_bgm_and_render(
     raw_video: Path,
     dub_voice_wav: Path,
-    bgm_file: Path,
+    inst_wav: Path,
+    vocals_wav: Path,
+    phrases: list[dict[str, Any]],
     video_dur: float,
     out_mp4: Path,
     speed_factor: float = 1.03,
 ) -> Path:
-    """100% mute original Russian audio; mix polished Kokoro US female voice over cohesive warm low-passed BGM."""
-    mixed_wav = out_mp4.with_name("final_mix.wav")
-    mix_cmd = [
-        "ffmpeg",
-        "-y",
-        "-stream_loop",
-        "-1",
-        "-i",
-        str(bgm_file),
-        "-i",
-        str(dub_voice_wav),
-        "-t",
-        f"{video_dur:.3f}",
-        "-filter_complex",
-        f"[0:a]atrim=duration={video_dur:.3f},asetpts=PTS-STARTPTS,"
-        "aformat=sample_rates=44100:channel_layouts=stereo,"
-        "lowpass=f=2400,volume=0.14[bgm];"
-        "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=1.15[vox];"
-        "[vox]asplit=2[vox_sc][vox_mix];"
-        "[bgm][vox_sc]sidechaincompress=threshold=0.015:ratio=4.0:attack=20:release=280[ducked];"
-        "[ducked][vox_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
-        "loudnorm=I=-14:TP=-1.5:LRA=11[outa]",
-        "-map",
-        "[outa]",
-        "-ar",
-        "44100",
-        "-ac",
-        "2",
-        str(mixed_wav),
-    ]
-    proc = run_cmd(mix_cmd, timeout=180)
-    if proc.returncode != 0 or not mixed_wav.exists():
-        raise RuntimeError(f"Audio mix failed: {proc.stderr[-300:]}")
+    """Keep creator's real background music/ambience with dual anti-bleed speech suppression & vocal ducking."""
+    work_dir = dub_voice_wav.parent
+    sr = 44100
+
+    # Ensure 44.1kHz stereo WAVs
+    inst_44 = work_dir / "inst_44.wav"
+    inst_notched = work_dir / "inst_notched.wav"
+    vox_44 = work_dir / "vox_44.wav"
+    dub_44 = work_dir / "dub_44.wav"
+    run_cmd(["ffmpeg", "-y", "-i", str(inst_wav), "-ar", str(sr), "-ac", "2", str(inst_44)], 60)
+    run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(inst_44),
+            "-af",
+            "equalizer=f=1200:width_type=h:width=2400:g=-14",
+            "-ar",
+            str(sr),
+            "-ac",
+            "2",
+            str(inst_notched),
+        ],
+        60,
+    )
+    run_cmd(["ffmpeg", "-y", "-i", str(vocals_wav), "-ar", str(sr), "-ac", "1", str(vox_44)], 60)
+    run_cmd(["ffmpeg", "-y", "-i", str(dub_voice_wav), "-ar", str(sr), "-ac", "2", str(dub_44)], 60)
+
+    inst_full, _ = sf.read(str(inst_44), dtype="float32")
+    inst_clean, _ = sf.read(str(inst_notched if inst_notched.exists() else inst_44), dtype="float32")
+    orig_vox, _ = sf.read(str(vox_44), dtype="float32")
+    dub_arr, _ = sf.read(str(dub_44), dtype="float32")
+
+    n_samples = int(round(video_dur * sr))
+
+    def _fit_len(arr: np.ndarray, ch: int = 2) -> np.ndarray:
+        if arr.ndim == 1 and ch == 2:
+            arr = np.column_stack([arr, arr])
+        elif arr.ndim > 1 and ch == 1:
+            arr = arr.mean(axis=1)
+        if len(arr) >= n_samples:
+            return arr[:n_samples]
+        pad_shape = (n_samples - len(arr), ch) if ch > 1 else (n_samples - len(arr),)
+        return np.concatenate([arr, np.zeros(pad_shape, dtype=np.float32)], axis=0)
+
+    inst_full = _fit_len(inst_full, 2)
+    inst_clean = _fit_len(inst_clean, 2)
+    orig_vox = _fit_len(orig_vox, 1)
+    dub_arr = _fit_len(dub_arr, 2)
+
+    # Build smooth anti-bleed speech mask: 1.0 during any spoken phrase OR any residual vocal energy
+    speech_mask = np.zeros(n_samples, dtype=np.float32)
+    pad_samples = int(0.14 * sr)
+    for p in phrases:
+        i0 = max(0, int(p["start"] * sr) - pad_samples)
+        i1 = min(n_samples, int(p["slot_end"] * sr) + pad_samples)
+        speech_mask[i0:i1] = 1.0
+
+    # Also detect any residual speech frames in orig_vox (100ms windows) -> suppress speech band cleanly
+    win = int(0.10 * sr)
+    for i0 in range(0, n_samples, win):
+        i1 = min(n_samples, i0 + win)
+        if np.sqrt(np.mean(orig_vox[i0:i1] ** 2)) > 0.015:
+            speech_mask[max(0, i0 - pad_samples) : min(n_samples, i1 + pad_samples)] = 1.0
+
+    # Smooth transitions over 160ms so background swells naturally with zero abrupt jumps
+    smooth_len = int(0.16 * sr)
+    if smooth_len > 1:
+        kernel = np.hanning(smooth_len * 2).astype(np.float32)
+        kernel /= np.sum(kernel)
+        speech_mask = np.convolve(speech_mask, kernel, mode="same")
+    speech_mask = np.clip(speech_mask, 0.0, 1.0)[:, None]
+
+    # Blend creator's real BGM: full real BGM during non-speaking parts (0.85), notched+ducked BGM during speech (0.18)
+    bgm_active = speech_mask * (0.18 * inst_clean) + (1.0 - speech_mask) * (0.85 * inst_full)
+    mixed = np.clip(bgm_active + 1.15 * dub_arr, -0.98, 0.98)
+
+    pre_norm = work_dir / "pre_norm.wav"
+    sf.write(str(pre_norm), mixed, sr)
 
     vf = (
         "scale=trunc(iw*1.05/2)*2:trunc(ih*1.05/2)*2,"
@@ -615,7 +721,7 @@ def mix_and_render_dubbed_video(
         "-i",
         str(raw_video),
         "-i",
-        str(mixed_wav),
+        str(pre_norm),
         "-map",
         "0:v:0",
         "-map",
@@ -629,7 +735,7 @@ def mix_and_render_dubbed_video(
         "-vf",
         vf,
         "-af",
-        f"atempo={speed_factor:.2f}",
+        f"loudnorm=I=-14:TP=-1.5:LRA=11,atempo={speed_factor:.2f}",
         "-c:v",
         "libx264",
         "-preset",
@@ -647,10 +753,9 @@ def mix_and_render_dubbed_video(
         "+faststart",
         str(out_mp4),
     ]
-    proc2 = run_cmd(vid_cmd, timeout=420)
-    mixed_wav.unlink(missing_ok=True)
-    if proc2.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size == 0:
-        raise RuntimeError(f"Final video render failed: {proc2.stderr[-300:]}")
+    proc = run_cmd(vid_cmd, timeout=420)
+    if proc.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size == 0:
+        raise RuntimeError(f"Final video render failed: {proc.stderr[-300:]}")
     return out_mp4
 
 
@@ -663,32 +768,37 @@ def dub_marina_video(
     engine: KokoroFemaleVoiceEngine | None = None,
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Smart dubber: skip music-only clips; 100% mute Russian + Gemini Vision + Kokoro-82M US Female dub."""
+    """Smart dubber: skip music-only clips; preserve creator's real BGM cleanly + tight lip-cadence Kokoro dubbing."""
     video_dur, has_audio = probe_video_duration(raw_video)
     if not has_audio or video_dur < 1.2:
         return {"dubbed": False, "reason": "no_audio"}
 
     cache_root = cache_dir or Path(os.environ.get("KOKORO_CACHE_DIR", "/tmp/kokoro_cache"))
-    with tempfile.TemporaryDirectory(prefix="marina_kokoro_") as td:
+    with tempfile.TemporaryDirectory(prefix="marina_sync_") as td:
         wdir = Path(td)
-        asr_data = transcribe_russian_raw_audio(raw_video, groq_key, wdir)
-        blocks = build_natural_speaking_blocks(asr_data, video_dur)
-        spoken, speech_stats = is_spoken_russian_reel(blocks)
+        asr_data = transcribe_russian_with_groq(raw_video, groq_key, wdir, tag="main")
+        phrases = build_lip_tight_phrases(asr_data, video_dur)
+        spoken, speech_stats = is_spoken_russian_reel(phrases)
         if not spoken:
             return {"dubbed": False, "reason": "music_or_ambient_only", "stats": speech_stats}
 
+        orig_wav = wdir / "orig_audio.wav"
+        run_cmd(["ffmpeg", "-y", "-i", str(raw_video), "-ar", "44100", "-ac", "2", str(orig_wav)], timeout=90)
+        vocals_wav, inst_wav = separate_creator_bgm_and_vocals(orig_wav, wdir, cache_root)
+        phrases = recover_missed_speech_gaps(vocals_wav, phrases, video_dur, groq_key, wdir)
+        _, speech_stats = is_spoken_russian_reel(phrases)
+
         keyframes = extract_visual_keyframes(raw_video, video_dur, wdir)
-        en_texts = translate_blocks_scene_locked(blocks, keyframes, context_text, gemini_key, groq_key)
+        en_texts = translate_phrases_lip_synced(phrases, keyframes, context_text, gemini_key, groq_key)
         active_engine = engine if engine is not None else KokoroFemaleVoiceEngine(cache_dir=cache_root)
-        dub_wav, blk_stats = render_kokoro_voice_track(blocks, en_texts, video_dur, wdir, active_engine)
-        bgm_file = ensure_cozy_bgm(cache_root, wdir)
-        mix_and_render_dubbed_video(raw_video, dub_wav, bgm_file, video_dur, out_mp4)
+        dub_wav, ph_stats = render_kokoro_lip_cadence_track(phrases, en_texts, video_dur, wdir, active_engine)
+        mix_creator_bgm_and_render(raw_video, dub_wav, inst_wav, vocals_wav, phrases, video_dur, out_mp4)
         return {
             "dubbed": True,
             "voice_engine": "kokoro-82M-onnx (0.72 af_heart + 0.28 af_bella)",
-            "russian_bleed_percent": 0,
+            "bgm_source": f"Creator original BGM isolated via {BGM_SPLITTER_MODEL}",
             "speech_stats": speech_stats,
-            "blocks": blk_stats,
+            "phrases": ph_stats,
         }
 
 
@@ -793,7 +903,7 @@ def run_sample_test(out_dir: Path, target_samples: int = 2) -> int:
                 report.append({"id": c["id"], "status": "download_skipped", "error": str(exc)})
                 continue
 
-            out_mp4 = out_dir / f"marina_kokoro_sample_{produced + 1}.mp4"
+            out_mp4 = out_dir / f"marina_v3_sample_{produced + 1}.mp4"
             t0 = time.time()
             res = dub_marina_video(
                 raw_video=raw_vid,
@@ -822,7 +932,7 @@ def run_sample_test(out_dir: Path, target_samples: int = 2) -> int:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Marina Brooks Kokoro-82M + Gemini Vision US English Dubbing")
+    parser = argparse.ArgumentParser(description="Marina Brooks Tight Lip-Cadence Dubber (Creator BGM + Kokoro-82M)")
     parser.add_argument("--sample-test", action="store_true", help="Generate 2 dubbed samples without uploading to Facebook")
     parser.add_argument("--out-dir", default="samples_out", help="Output directory for sample test")
     parser.add_argument("--count", type=int, default=2, help="Number of spoken Russian samples to dub")
