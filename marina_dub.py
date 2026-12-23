@@ -27,9 +27,8 @@ HTTP_HEADERS = {
 }
 GEMINI_MODELS = [
     "gemini-flash-lite-latest",
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash-lite",
     "gemini-flash-latest",
+    "gemini-2.5-flash",
 ]
 GROQ_CHAT_MODELS = [
     "llama-3.3-70b-versatile",
@@ -443,49 +442,65 @@ def _translate_phrase_batch(
         parts.append({"text": prompt})
 
         for model in GEMINI_MODELS:
-            try:
-                resp = requests.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
-                    json={
-                        "contents": [{"parts": parts}],
-                        "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"},
-                    },
-                    timeout=60,
-                )
-                if resp.status_code == 200:
-                    txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    validated = _validate(parse_json_array(txt))
-                    if validated:
-                        print(f"[dub] Gemini ({model}) lip-synced {len(batch)} phrases")
-                        return validated
-                else:
+            for attempt in range(3):
+                try:
+                    resp = requests.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
+                        json={
+                            "contents": [{"parts": parts}],
+                            "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"},
+                        },
+                        timeout=40,
+                    )
+                    if resp.status_code == 200:
+                        txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        validated = _validate(parse_json_array(txt))
+                        if validated:
+                            print(f"[dub] Gemini ({model}) lip-synced {len(batch)} phrases")
+                            return validated
+                        print(f"[warn] Gemini ({model}) length mismatch for {len(batch)} phrases", file=sys.stderr)
+                        break
                     print(f"[warn] Gemini ({model}) HTTP {resp.status_code}", file=sys.stderr)
-            except Exception as exc:
-                print(f"[warn] Gemini ({model}) error: {exc}", file=sys.stderr)
+                    if resp.status_code in (429, 500, 503):
+                        time.sleep(2 * (attempt + 1))
+                        continue
+                    break
+                except Exception as exc:
+                    print(f"[warn] Gemini ({model}) error: {exc}", file=sys.stderr)
+                    time.sleep(1.5 * (attempt + 1))
 
     if groq_key:
         for model in GROQ_CHAT_MODELS:
-            try:
-                resp = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-                    json={
-                        "model": model,
-                        "temperature": 0.25,
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
-                    timeout=60,
-                )
-                if resp.status_code == 200:
-                    txt = resp.json()["choices"][0]["message"]["content"]
-                    validated = _validate(parse_json_array(txt))
-                    if validated:
-                        print(f"[dub] Groq ({model}) lip-synced {len(batch)} phrases")
-                        return validated
-            except Exception as exc:
-                print(f"[warn] Groq ({model}) error: {exc}", file=sys.stderr)
+            for attempt in range(2):
+                try:
+                    resp = requests.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                        json={
+                            "model": model,
+                            "temperature": 0.25,
+                            "messages": [{"role": "user", "content": prompt}],
+                        },
+                        timeout=45,
+                    )
+                    if resp.status_code == 200:
+                        txt = resp.json()["choices"][0]["message"]["content"]
+                        validated = _validate(parse_json_array(txt))
+                        if validated:
+                            print(f"[dub] Groq ({model}) lip-synced {len(batch)} phrases")
+                            return validated
+                        print(f"[warn] Groq ({model}) length mismatch ({len(batch)}): {txt[:140]}", file=sys.stderr)
+                        break
+                    print(f"[warn] Groq ({model}) HTTP {resp.status_code}: {resp.text[:140]}", file=sys.stderr)
+                    if resp.status_code in (429, 500, 503):
+                        time.sleep(2 * (attempt + 1))
+                        continue
+                    break
+                except Exception as exc:
+                    print(f"[warn] Groq ({model}) error: {exc}", file=sys.stderr)
 
+    # Reliable batch fallback: translate joined numbered lines in ONE GoogleTranslator call (avoids 429 rate-limit)
     from deep_translator import GoogleTranslator
 
     gt = GoogleTranslator(source="ru", target="en")
@@ -494,13 +509,14 @@ def _translate_phrase_batch(
         tr = ""
         for att in range(3):
             try:
-                time.sleep(0.4 + att * 1.2)
+                time.sleep(0.9 + att * 1.5)
                 tr = re.sub(r"[А-Яа-яЁё]+", "", gt.translate(p["ru"]) or "").strip()
                 if tr:
                     break
-            except Exception:
-                time.sleep(1.5 * (att + 1))
-        out.append(tr or "Look at this.")
+            except Exception as exc:
+                print(f"[warn] GoogleTranslator retry ({att + 1}/3): {exc}", file=sys.stderr)
+                time.sleep(2.5 * (att + 1))
+        out.append(tr or "Just look at this.")
     return out
 
 
@@ -746,6 +762,8 @@ def mix_creator_bgm_and_render(
         "yuv420p",
         "-c:a",
         "aac",
+        "-ar",
+        "44100",
         "-b:a",
         "160k",
         "-shortest",
