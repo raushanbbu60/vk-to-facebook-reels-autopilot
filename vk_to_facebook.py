@@ -132,7 +132,19 @@ def best_photo_url(photo: dict[str, Any]) -> str | None:
     return str(orig) if orig else None
 
 
+def is_restricted_video(vid: dict[str, Any]) -> bool:
+    if not isinstance(vid, dict):
+        return True
+    if vid.get("content_restricted") == 1 or vid.get("restriction"):
+        return True
+    if str(vid.get("title") or "").strip().lower() == "access restricted":
+        return True
+    return False
+
+
 def build_video_item(vid: dict[str, Any], post_text: str = "", post_date: int | None = None) -> dict[str, Any] | None:
+    if is_restricted_video(vid):
+        return None
     owner_id = vid.get("owner_id")
     video_id = vid.get("id")
     if owner_id is None or video_id is None:
@@ -162,6 +174,8 @@ def fetch_route_items(route: dict[str, Any], vk_token: str, secrets: list[str]) 
 
     wall = vk_api_call("wall.get", vk_token, secrets, owner_id=oid, count=30)
     for post in wall.get("items", []):
+        if post.get("marked_as_ads") == 1 or post.get("is_pinned") == 1:
+            continue
         post_id = post.get("id")
         post_text = (post.get("text") or "").strip()
         post_date = int(post.get("date") or 0)
@@ -223,6 +237,9 @@ def enrich_video_text(item: dict[str, Any], vk_token: str, secrets: list[str]) -
         entries = resp.get("items") or []
         if entries:
             v = entries[0]
+            if is_restricted_video(v):
+                item["restricted"] = True
+                return
             if v.get("description") and not item["description"]:
                 item["description"] = v["description"].strip()
             if v.get("title") and (not item["title"] or item["title"].startswith("Clip by ")):
@@ -285,6 +302,10 @@ def download_direct_vk_mp4_fallback(url: str, work_dir: Path) -> Path | None:
         return None
 
 
+class VideoUnavailableError(RuntimeError):
+    """Raised when VK video is restricted, deleted, private, or cannot be downloaded."""
+
+
 def download_video(item: dict[str, Any], work_dir: Path) -> Path:
     out_tmpl = str(work_dir / "raw.%(ext)s")
     fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
@@ -324,7 +345,11 @@ def download_video(item: dict[str, Any], work_dir: Path) -> Path:
                 if direct:
                     return direct
                 break
+            if any(k in last_err.lower() for k in ("access restricted", "restricted by", "private video")):
+                raise VideoUnavailableError(f"Video {item['id']} unavailable/restricted on VK: {last_err}")
             time.sleep(1.5 * (2**attempt))
+    if any(k in last_err.lower() for k in ("access restricted", "restricted", "private", "unavailable", "not found", "copyright", "deleted", "403", "404")):
+        raise VideoUnavailableError(f"Video {item['id']} unavailable across all VK URLs: {last_err}")
     raise RuntimeError(f"Failed to download video {item['id']}: {last_err}")
 
 
@@ -688,6 +713,8 @@ def deliver_item(
     page_token = resolve_page_access_token(page_id, raw_page_token, secrets)
 
     enrich_video_text(item, vk_token, secrets)
+    if item.get("restricted"):
+        raise VideoUnavailableError(f"Video {item['id']} is restricted by its creator on VK.")
     caption = generate_english_caption(item, gemini_key, secrets)
 
     if item["kind"] == "photo":
@@ -782,7 +809,10 @@ def process_route(
 
     print(f"[info] [{name}] Found {len(unseen)} new item(s).")
     for item in unseen:
-        deliver_item(route, item, vk_token, gemini_key, secrets)
+        try:
+            deliver_item(route, item, vk_token, gemini_key, secrets)
+        except VideoUnavailableError as exc:
+            print(f"[warn] [{name}] Skipping restricted/unavailable item {item['id']}: {redact_secrets(str(exc), secrets)}", file=sys.stderr)
         route_ids.append(item["id"])
         state_routes[name] = route_ids[-MAX_IDS_PER_ROUTE:]
         save_state(posted_path, state_routes)
